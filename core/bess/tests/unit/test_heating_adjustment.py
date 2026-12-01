@@ -9,6 +9,7 @@ import pytest
 
 from core.bess.battery_system_manager import BatterySystemManager
 from core.bess.heating_adjustment import (
+    TYPICAL_BALANCE_TEMPERATURE_C,
     fit_heating_sensitivity,
     heating_adjusted_forecast,
     recorder_hourly_values,
@@ -54,6 +55,32 @@ class TestFitHeatingSensitivity:
 
         assert sensitivity == pytest.approx(TRUE_SENSITIVITY, rel=0.1)
         assert balance == pytest.approx(TRUE_BALANCE_C, abs=1.0)
+
+    def test_history_always_below_every_candidate_falls_back_to_typical_balance(
+        self,
+    ) -> None:
+        # Never above 10 °C: every candidate balance fits equally well, so the
+        # data cannot place the balance and the typical heat-pump value is used.
+        load, temp = _history(28, lambda d: 0.0 - 5.0 * math.sin(d / 5.0), START)
+
+        sensitivity, balance = fit_heating_sensitivity(load, temp)
+
+        assert sensitivity == pytest.approx(TRUE_SENSITIVITY, rel=0.1)
+        assert balance == TYPICAL_BALANCE_TEMPERATURE_C
+
+    def test_a_balance_the_data_can_place_is_not_overridden(self) -> None:
+        load: dict[datetime, float] = {}
+        temp: dict[datetime, float] = {}
+        for day in range(28):
+            for hour in range(24):
+                t = START + timedelta(days=day, hours=hour)
+                temperature = 4.0 + 10.0 * math.sin(day / 4.0) + 2.0 * math.sin(hour)
+                temp[t] = temperature
+                load[t] = BASE_LOAD[hour] + 0.2 * max(0.0, 12.0 - temperature)
+
+        _, balance = fit_heating_sensitivity(load, temp)
+
+        assert balance == 12.0
 
     def test_summer_history_without_heating_gives_no_sensitivity(self) -> None:
         load, temp = _history(28, lambda d: 22.0 + 2.0 * math.sin(d), START)

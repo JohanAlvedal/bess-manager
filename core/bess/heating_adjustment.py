@@ -25,6 +25,17 @@ HEATING_FIT_DAYS = 28
 # heating degrees explain the load best, so no per-install setting is needed.
 BALANCE_TEMPERATURE_CANDIDATES_C = tuple(float(t) for t in range(10, 19))
 
+# Balance used when the history cannot place it: if every recorded hour lies
+# below several candidates, those candidates fit equally well (heating degrees
+# differ only by a constant). Typical for a Nordic heat-pump house.
+TYPICAL_BALANCE_TEMPERATURE_C = 15.0
+
+# Candidates whose explained variance is within this fraction of the best are
+# treated as indistinguishable. Numerical, not statistical: candidates above
+# every recorded temperature fit identically, while ones the data can tell
+# apart still differ by far more (a true 12 °C vs 15 °C balance differs ~1 %).
+BALANCE_FIT_TOLERANCE = 1e-6
+
 # Below this many paired hours (load and temperature both recorded) the
 # regression is too thin to trust.
 MIN_PAIRED_HOURS = 72
@@ -81,6 +92,10 @@ def fit_heating_sensitivity(
     mean, so the slope measures how load moves with temperature from day to
     day rather than the daily pattern (cold nights, busy evenings) both share.
 
+    When several balance temperatures explain the load equally well — the
+    history never rose above them, so it cannot tell them apart — the one
+    nearest TYPICAL_BALANCE_TEMPERATURE_C is used.
+
     Returns a sensitivity of 0.0 when there is too little paired history or
     the load does not follow heating degrees at any candidate balance
     temperature; the balance temperature is then meaningless.
@@ -94,7 +109,7 @@ def fit_heating_sensitivity(
     if load_variance <= 0.0:
         return 0.0, BALANCE_TEMPERATURE_CANDIDATES_C[-1]
 
-    best: tuple[float, float, float] | None = None  # (explained, slope, balance)
+    fits: list[tuple[float, float, float]] = []  # (explained, slope, balance)
     for balance in BALANCE_TEMPERATURE_CANDIDATES_C:
         degree_residuals = _hour_of_day_residuals(
             {t: _heating_degrees(temperature_by_hour[t], balance) for t in paired}
@@ -106,13 +121,21 @@ def fit_heating_sensitivity(
         slope = covariance / degree_variance
         if slope <= 0.0:
             continue
-        explained = slope * covariance / load_variance
-        if best is None or explained > best[0]:
-            best = (explained, slope, balance)
+        fits.append((slope * covariance / load_variance, slope, balance))
 
-    if best is None or best[0] < MIN_EXPLAINED_VARIANCE:
+    if not fits:
         return 0.0, BALANCE_TEMPERATURE_CANDIDATES_C[-1]
-    return best[1], best[2]
+    best_explained = max(explained for explained, _, _ in fits)
+    if best_explained < MIN_EXPLAINED_VARIANCE:
+        return 0.0, BALANCE_TEMPERATURE_CANDIDATES_C[-1]
+    indistinguishable = [
+        fit for fit in fits if fit[0] >= best_explained * (1.0 - BALANCE_FIT_TOLERANCE)
+    ]
+    _, slope, balance = min(
+        indistinguishable,
+        key=lambda fit: abs(fit[2] - TYPICAL_BALANCE_TEMPERATURE_C),
+    )
+    return slope, balance
 
 
 def reference_heating_degrees(
