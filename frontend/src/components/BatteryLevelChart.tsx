@@ -211,10 +211,10 @@ export const BatteryLevelChart: React.FC<BatteryLevelChartProps> = ({ hourlyData
   const firstPredictedHour = firstPredictedIdx > -1 ? chartData[firstPredictedIdx].hour : null;
   const lastTodayHour = lastTodayIdx > -1 ? chartData[lastTodayIdx - 1]?.hour : maxHourValue;
 
-  // The x-axis here is categorical, so a ReferenceLine only renders on an
-  // existing data x-value — snap "now" to the nearest period boundary.
+  // The x-axis is categorical and points sit at period END, so the running
+  // period spans [start, start + 1 period] — both existing x-values.
   const periodsPerHour = resolution === 'quarter-hourly' ? 4 : 1;
-  const nowX = currentHour === null ? null : Math.round(currentHour * periodsPerHour) / periodsPerHour;
+  const nowPeriodStart = currentHour === null ? null : Math.floor(currentHour * periodsPerHour) / periodsPerHour;
 
   const maxAction = Math.max(
     ...chartData.map(d => (d.solarCharging || 0) + (d.gridCharging || 0)),
@@ -331,6 +331,19 @@ export const BatteryLevelChart: React.FC<BatteryLevelChartProps> = ({ hourlyData
               />
             )}
 
+            {nowPeriodStart !== null && (
+              <ReferenceArea
+                yAxisId="left"
+                x1={nowPeriodStart}
+                x2={nowPeriodStart + 1 / periodsPerHour}
+                fill={isDarkMode ? 'rgba(255,255,255,0.22)' : 'rgba(17,24,39,0.16)'}
+                stroke={isDarkMode ? '#ffffff' : '#111827'}
+                strokeOpacity={0.5}
+                ifOverflow="hidden"
+                label={{ value: 'Now', position: 'insideTop', fontSize: 11, fill: colors.text }}
+              />
+            )}
+
             {/* Free-import windows (Octoplus Power Up / Happy Hour) */}
             {freeImportSegments.map((seg, i) => (
               <ReferenceArea
@@ -418,16 +431,6 @@ export const BatteryLevelChart: React.FC<BatteryLevelChartProps> = ({ hourlyData
               dot={false}
               connectNulls={false}
             />
-
-            {nowX !== null && (
-              <ReferenceLine
-                x={nowX}
-                yAxisId="left"
-                stroke={isDarkMode ? '#ffffff' : '#111827'}
-                strokeWidth={2}
-                label={{ value: 'Now', position: 'insideTopLeft', fontSize: 11, fill: colors.text }}
-              />
-            )}
           </ComposedChart>
         </ResponsiveContainer>
       </div>
