@@ -57,6 +57,7 @@ SHARED_SENSOR_KEYS = frozenset(
         "current_l3",
         "discharge_inhibit",
         "weather_entity",
+        "outdoor_temperature",
     }
 )
 

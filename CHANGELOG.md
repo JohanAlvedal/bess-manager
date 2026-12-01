@@ -4,6 +4,12 @@ All notable changes to BESS Battery Manager will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **HA Statistics consumption forecast follows cold spells and thaws** — map an Outdoor Temperature Sensor (and a weather entity) under Weather Integration, and the 7-day profile is raised when the forecast is colder than the past week and lowered when it is milder. The house's heating sensitivity and balance temperature are learned from the last 28 days, so above the balance temperature — summer and early autumn — nothing changes.
+
 ## [11.2.0] - 2026-11-27
 
 ### Added
