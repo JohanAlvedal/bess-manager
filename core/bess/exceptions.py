@@ -44,6 +44,18 @@ class HAStatisticsUnavailableError(BESSException):
         super().__init__(message or "HA Statistics data is not available")
 
 
+class HeatingAdjustmentUnavailableError(BESSException):
+    """Raised when the outdoor-temperature consumption adjustment lacks its inputs.
+
+    The adjustment needs recorded outdoor temperature (for the fit and the
+    reference week) and a weather entity (for the forecast). Without them the
+    unadjusted ha_statistics forecast is used and the failure is surfaced.
+    """
+
+    def __init__(self, message: str | None = None):
+        super().__init__(message or "Heating adjustment inputs are not available")
+
+
 class HistoricalDataUnavailableError(BESSException):
     """Raised when InfluxDB historical energy-flow data is unavailable.
 

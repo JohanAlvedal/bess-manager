@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **HA Statistics consumption forecast follows cold spells and thaws** — map an Outdoor Temperature Sensor (and a weather entity) under Weather Integration, and the 7-day profile is raised when the forecast is colder than the past week and lowered when it is milder. The house's heating sensitivity and balance temperature are learned from the last 28 days, so above the balance temperature — summer and early autumn — nothing changes.
+
 ### Fixed
 
 - **HA Statistics consumption forecast works without a load energy sensor** — on platforms with no load register (Huawei without EMMA, SolaX native) the hourly profile is derived from the solar, grid import/export and battery charged/discharged lifetime sensors, with their full recorder history, instead of falling back to the fixed profile.

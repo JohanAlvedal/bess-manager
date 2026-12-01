@@ -223,6 +223,12 @@ export function HomeFormSection({ form, onChange, sensors, realtimeFuseGuardSupp
               a trimmed average that filters out outlier spikes like EV charging. No extra integrations needed.
               Configure the load consumption sensor in the <strong>Sensors</strong> tab under Consumption Forecast.
             </p>
+            <p className="text-xs text-gray-500 dark:text-gray-400 pt-1">
+              With an <strong>Outdoor Temperature Sensor</strong> and a weather entity mapped under Weather
+              Integration, the profile is also adjusted for the forecast cold: more load when it will be colder
+              than the past week, less when milder. The house's heating sensitivity is learned from the last
+              28 days; above the heating balance temperature (summer, early autumn) nothing changes.
+            </p>
             <ManagedLoadSensorsField
               sensors={form.managedLoadSensors}
               onChange={v => onChange({ ...form, managedLoadSensors: v })}

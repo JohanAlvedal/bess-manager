@@ -612,12 +612,18 @@ export const INTEGRATIONS: IntegrationDef[] = [
     id: 'weather',
     name: 'Weather Integration',
     required: false,
-    description: 'HA weather entity (e.g. weather.home from Met.no or Open-Meteo) — used for LFP cold-temperature derating when enabled',
+    description: 'HA weather entity (e.g. weather.home from Met.no or Open-Meteo) — used for LFP cold-temperature derating when enabled. Add an outdoor temperature sensor to let the HA Statistics consumption forecast follow cold spells and thaws.',
     sensorGroups: [
       {
         name: 'Weather Entity',
         sensors: [
           { key: 'weather_entity', label: 'HA Weather Entity', required: false },
+        ],
+      },
+      {
+        name: 'Outdoor Temperature',
+        sensors: [
+          { key: 'outdoor_temperature', label: 'Outdoor Temperature Sensor', required: false },
         ],
       },
     ],

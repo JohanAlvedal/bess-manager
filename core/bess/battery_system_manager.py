@@ -9,6 +9,7 @@ import os
 import traceback
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import time as dt_time
 from typing import Any, ClassVar
 
 import requests
@@ -33,6 +34,7 @@ from .entsoe_source import EntsoeSource
 from .exceptions import (
     ConsumptionOverlayError,
     HAStatisticsUnavailableError,
+    HeatingAdjustmentUnavailableError,
     HistoricalDataUnavailableError,
     ManagedLoadsError,
     PeakShavingSensorError,
@@ -48,6 +50,13 @@ from .health_check import (
     run_system_health_checks,
 )
 from .health_recovery_tracker import HealthRecovery, HealthRecoveryTracker
+from .heating_adjustment import (
+    HEATING_FIT_DAYS,
+    fit_heating_sensitivity,
+    heating_adjusted_forecast,
+    recorder_hourly_values,
+    reference_heating_degrees,
+)
 from .historical_data_store import HistoricalDataStore
 from .huawei_controller import HuaweiController
 from .inverter_controller import InverterController
@@ -94,7 +103,7 @@ from .time_utils import (
     get_period_count,
     period_index_to_timestamp,
 )
-from .weather import fetch_temperature_forecast
+from .weather import fetch_hourly_weather_forecast, fetch_temperature_forecast
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +321,13 @@ class BatterySystemManager:
         # solar's controller.get_solar_forecast() every quarterly run.
         self._consumption_predictions: list[float] | None = None
         self._consumption_predictions_date: date | None = None
+
+        # Heating model (sensitivity, balance °C, reference degrees per hour)
+        # fitted from full calendar days ending at today's midnight, so like
+        # the consumption profile it is refitted on date rollover. Keyed by
+        # the outdoor-temperature entity too, so remapping it refits at once.
+        self._heating_model: tuple[float, float, list[float | None]] | None = None
+        self._heating_model_key: tuple[date, str] | None = None
 
         # Critical sensor failure tracking for graceful degradation
         self._critical_sensor_failures = []
@@ -1948,8 +1964,11 @@ class BatterySystemManager:
             )
         return stats
 
-    def _fetch_ha_statistics_raw(self) -> tuple[str, list[dict]]:
-        """Resolve the load-consumption statistic_id and fetch its raw 7-day stats.
+    def _fetch_ha_statistics_raw(self, days: int = 7) -> tuple[str, list[dict]]:
+        """Resolve the load-consumption statistic_id and fetch its raw stats.
+
+        ``days`` full calendar days ending at today's midnight: 7 for the
+        profile and the debug export, longer for the heating-sensitivity fit.
 
         Shared by _get_ha_statistics_forecast (which reduces this to a
         time-of-day profile) and get_ha_statistics_for_debug_export (which
@@ -1974,7 +1993,7 @@ class BatterySystemManager:
         from datetime import time
 
         today_date = time_utils.today()
-        start_date = today_date - timedelta(days=7)
+        start_date = today_date - timedelta(days=days)
         tz = time_utils.TIMEZONE
 
         start_dt = datetime.combine(start_date, time(0, 0), tzinfo=tz)
@@ -1997,7 +2016,7 @@ class BatterySystemManager:
         if not stats:
             raise HAStatisticsUnavailableError(
                 f"No statistics data returned for {target_sensor} "
-                f"(statistic_id: {statistic_id}) in the past 7 days"
+                f"(statistic_id: {statistic_id}) in the past {days} days"
             )
 
         managed_load_sensors = self.home_settings.managed_load_sensors
@@ -2010,7 +2029,7 @@ class BatterySystemManager:
                 if not m_stats:
                     raise ManagedLoadsError(
                         f"No statistics data returned for managed-load sensor "
-                        f"'{sensor_entity_id}' in the past 7 days"
+                        f"'{sensor_entity_id}' in the past {days} days"
                     )
                 managed_stats.append(m_stats)
 
@@ -2044,6 +2063,156 @@ class BatterySystemManager:
         except (HAStatisticsUnavailableError, ManagedLoadsError):
             return None
         return {"statistic_id": statistic_id, "stats": stats}
+
+    def _fetch_outdoor_temperature_by_hour(
+        self, entity_id: str, days: int
+    ) -> dict[datetime, float]:
+        """Hourly mean outdoor temperature for ``days`` full days ending at midnight.
+
+        Raises:
+            HeatingAdjustmentUnavailableError: the recorder holds no
+                temperature statistics for the entity in that window.
+        """
+        today_date = time_utils.today()
+        tz = time_utils.TIMEZONE
+        start_dt = datetime.combine(
+            today_date - timedelta(days=days), dt_time(0, 0), tzinfo=tz
+        )
+        end_dt = datetime.combine(today_date, dt_time(0, 0), tzinfo=tz)
+        result = self.controller.get_statistics_during_period(
+            statistic_ids=[entity_id],
+            start_time=start_dt.isoformat(),
+            end_time=end_dt.isoformat(),
+            period="hour",
+            types=["mean"],
+        )
+        temperatures = recorder_hourly_values(result.get(entity_id, []), "mean")
+        if not temperatures:
+            raise HeatingAdjustmentUnavailableError(
+                f"No temperature statistics for outdoor temperature sensor "
+                f"'{entity_id}' in the past {days} days -- it needs a "
+                f"state_class of measurement for HA to keep long-term statistics"
+            )
+        return temperatures
+
+    def _get_heating_model(
+        self, outdoor_entity: str
+    ) -> tuple[float, float, list[float | None]]:
+        """Heating sensitivity, balance temperature and the reference week's degrees.
+
+        The fit uses a longer window than the profile so day-to-day weather
+        varies enough to separate heating from habit; the reference uses the
+        profile's own 7 days, because that is the heating the profile holds.
+
+        Raises:
+            HAStatisticsUnavailableError, ManagedLoadsError: load history
+                unavailable (same as the ha_statistics profile).
+            HeatingAdjustmentUnavailableError: temperature history unavailable.
+        """
+        key = (time_utils.today(), outdoor_entity)
+        if self._heating_model is not None and self._heating_model_key == key:
+            return self._heating_model
+
+        _, load_stats = self._fetch_ha_statistics_raw(days=HEATING_FIT_DAYS)
+        load_by_hour = recorder_hourly_values(load_stats, "change")
+        temperature_by_hour = self._fetch_outdoor_temperature_by_hour(
+            outdoor_entity, HEATING_FIT_DAYS
+        )
+        sensitivity, balance = fit_heating_sensitivity(
+            load_by_hour, temperature_by_hour
+        )
+        reference_start = datetime.combine(
+            time_utils.today() - timedelta(days=7),
+            dt_time(0, 0),
+            tzinfo=time_utils.TIMEZONE,
+        )
+        reference = reference_heating_degrees(
+            {t: v for t, v in temperature_by_hour.items() if t >= reference_start},
+            balance,
+        )
+        logger.info(
+            "Heating model: %.3f kWh/h per degree below %.0f°C "
+            "(fitted on %d days; 0 means no heating signal)",
+            sensitivity,
+            balance,
+            HEATING_FIT_DAYS,
+        )
+        self._heating_model = (sensitivity, balance, reference)
+        self._heating_model_key = key
+        return self._heating_model
+
+    def _apply_heating_adjustment(
+        self, consumption_predictions: list[float], first_day: date
+    ) -> list[float]:
+        """Adjust the ha_statistics forecast for forecast-vs-reference outdoor cold.
+
+        Active only for the ha_statistics strategy with both an outdoor
+        temperature sensor and a weather entity mapped. If an input is missing
+        the unadjusted forecast is used and the failure is recorded, since the
+        forecast without it is still a valid basis for planning.
+        """
+        if self.home_settings.consumption_strategy != "ha_statistics":
+            return consumption_predictions
+        outdoor_entity = self.controller.sensors.get("outdoor_temperature")
+        if not outdoor_entity:
+            return consumption_predictions
+
+        try:
+            weather_entity = self.controller.sensors.get("weather_entity")
+            if not weather_entity:
+                raise HeatingAdjustmentUnavailableError(
+                    "An outdoor temperature sensor is mapped but no weather "
+                    "entity is -- map one under Weather Integration in the "
+                    "Sensors tab"
+                )
+            sensitivity, balance, reference = self._get_heating_model(outdoor_entity)
+            if sensitivity == 0.0:
+                self._runtime_failure_tracker.dismiss_by_category("HEATING_ADJUSTMENT")
+                return consumption_predictions
+            forecast_rows = fetch_hourly_weather_forecast(
+                ha_url=self.controller.base_url,
+                ha_token=self.controller.token,
+                weather_entity=weather_entity,
+                timezone=str(time_utils.TIMEZONE),
+            )
+        except (
+            HAStatisticsUnavailableError,
+            ManagedLoadsError,
+            HeatingAdjustmentUnavailableError,
+            RuntimeError,
+            requests.RequestException,
+        ) as e:
+            logger.error("Heating adjustment skipped: %s", e)
+            if not self._runtime_failure_tracker.has_active_failure(
+                "HEATING_ADJUSTMENT"
+            ):
+                self._runtime_failure_tracker.record_failure(
+                    category="HEATING_ADJUSTMENT",
+                    operation=(
+                        "Outdoor-temperature adjustment of the consumption "
+                        "forecast -- using the unadjusted forecast"
+                    ),
+                    error=e,
+                )
+            return consumption_predictions
+
+        self._runtime_failure_tracker.dismiss_by_category("HEATING_ADJUSTMENT")
+        forecast_by_hour = {
+            row["datetime"]: row["temperature"] for row in forecast_rows
+        }
+        adjusted = heating_adjusted_forecast(
+            consumption_predictions,
+            first_day,
+            forecast_by_hour,
+            sensitivity,
+            balance,
+            reference,
+        )
+        logger.info(
+            "Heating adjustment: %+.2f kWh over the horizon",
+            sum(adjusted) - sum(consumption_predictions),
+        )
+        return adjusted
 
     def get_consumption_overlay_for_debug_export(self) -> dict:
         """Declared overlay blocks beside the managed loads' measured energy (#863).
@@ -2772,6 +2941,14 @@ class BatterySystemManager:
                 len(tomorrow_solar),
             )
             solar_predictions = solar_predictions + tomorrow_solar
+
+        # --- Outdoor-temperature adjustment ---
+        # Per real day, not on the cached wall-clock profile: it follows the
+        # weather forecast for each day of the horizon. Before the overlay so
+        # the user's planned changes stay a separate, visible layer.
+        consumption_predictions = self._apply_heating_adjustment(
+            consumption_predictions, first_day
+        )
 
         # --- Apply the user's planned consumption changes (issue #428) ---
         # Deliberately here, not inside _get_consumption_profile: after the
