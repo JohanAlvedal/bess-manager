@@ -56,3 +56,54 @@ def derive_load_consumption(
         - battery_charged
         - export_to_grid
     )
+
+
+# The lifetime counter (sensor key) behind each derive_load_consumption input.
+LOAD_BALANCE_COUNTERS: dict[str, str] = {
+    "solar_production": "lifetime_solar_energy",
+    "import_from_grid": "lifetime_import_from_grid",
+    "export_to_grid": "lifetime_export_to_grid",
+    "battery_charged": "lifetime_battery_charged",
+    "battery_discharged": "lifetime_battery_discharged",
+}
+
+
+def derive_hourly_load_changes(
+    changes_by_input: dict[str, list[dict]],
+) -> tuple[list[dict], int]:
+    """Derive hourly load from HA Recorder ``change`` statistics of the counters.
+
+    ``changes_by_input`` maps each :data:`LOAD_BALANCE_COUNTERS` input name to
+    that counter's raw ``{"start", "change"}`` entries from one recorder
+    query window, so the ``start`` values line up across counters. Only hours
+    where all five counters report a change are derived: an hour missing a
+    term would be load plus or minus that term.
+
+    Per-hour deltas can come out slightly negative from counter rounding
+    (see :func:`derive_load_consumption`); those are clamped to 0 and counted.
+
+    Returns:
+        ``(entries, clamped_hours)`` — entries in the same
+        ``{"start", "change"}`` shape, ordered as the solar counter's.
+    """
+    by_start: dict[str, dict[object, float]] = {}
+    for name, entries in changes_by_input.items():
+        by_start[name] = {
+            entry["start"]: float(entry["change"])
+            for entry in entries
+            if entry.get("start") is not None and entry.get("change") is not None
+        }
+
+    derived: list[dict] = []
+    clamped_hours = 0
+    for start in by_start["solar_production"]:
+        if not all(start in by_start[name] for name in LOAD_BALANCE_COUNTERS):
+            continue
+        load = derive_load_consumption(
+            **{name: by_start[name][start] for name in LOAD_BALANCE_COUNTERS}
+        )
+        if load < 0:
+            clamped_hours += 1
+            load = 0.0
+        derived.append({"start": start, "change": load})
+    return derived, clamped_hours

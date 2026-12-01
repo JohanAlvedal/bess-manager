@@ -86,3 +86,25 @@ describe('HomeFormSection export limit (#910)', () => {
     expect(screen.queryByRole('switch', EXPORT_TOGGLE)).not.toBeInTheDocument();
   });
 });
+
+describe('HomeFormSection HA Statistics availability', () => {
+  const haStatsOption = () => screen.getByLabelText(/HA Statistics/i) as HTMLInputElement;
+  const COUNTERS = {
+    lifetime_solar_energy: 'sensor.solar_total',
+    lifetime_import_from_grid: 'sensor.import_total',
+    lifetime_export_to_grid: 'sensor.export_total',
+    lifetime_battery_charged: 'sensor.charged_total',
+    lifetime_battery_discharged: 'sensor.discharged_total',
+  };
+
+  it('is selectable without a load sensor when all five energy counters are mapped', () => {
+    render(<HomeFormSection form={BASE_FORM} onChange={vi.fn()} sensors={COUNTERS} />);
+    expect(haStatsOption().disabled).toBe(false);
+  });
+
+  it('stays disabled when a counter is missing and no load sensor is mapped', () => {
+    const { lifetime_battery_charged: _omitted, ...partial } = COUNTERS;
+    render(<HomeFormSection form={BASE_FORM} onChange={vi.fn()} sensors={partial} />);
+    expect(haStatsOption().disabled).toBe(true);
+  });
+});

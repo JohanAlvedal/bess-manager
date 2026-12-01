@@ -446,3 +446,99 @@ class TestQuarterlyProfileExtraction:
         manager = _create_manager_with_stats(controller, {stat_id: stats})
 
         assert manager._get_ha_statistics_forecast() == pytest.approx(expected)
+
+
+COUNTER_SENSORS = {
+    "lifetime_solar_energy": "sensor.solar_total",
+    "lifetime_import_from_grid": "sensor.import_total",
+    "lifetime_export_to_grid": "sensor.export_total",
+    "lifetime_battery_charged": "sensor.battery_charged_total",
+    "lifetime_battery_discharged": "sensor.battery_discharged_total",
+}
+
+
+def _create_manager_without_load_sensor(
+    counter_stats: dict[str, list[dict]],
+) -> BatterySystemManager:
+    """A Huawei-without-EMMA style setup: five counters mapped, no load sensor."""
+    controller = MockHomeAssistantController()
+    manager = _create_manager_with_stats(controller, {})
+    controller.sensors = dict(COUNTER_SENSORS)
+
+    def strict_resolve(sensor_key: str) -> tuple[str, str]:
+        entity_id = controller.sensors.get(sensor_key)
+        if not entity_id:
+            raise ValueError(f"No entity ID configured for sensor '{sensor_key}'")
+        return entity_id, "configured"
+
+    def statistics(
+        statistic_ids: list[str],
+        start_time: str,
+        end_time: str | None = None,
+        period: str = "hour",
+        types: list[str] | None = None,
+    ) -> dict[str, list[dict]]:
+        return {sid: counter_stats.get(sid, []) for sid in statistic_ids}
+
+    controller._resolve_entity_id = strict_resolve  # type: ignore[method-assign]
+    controller.get_statistics_during_period = statistics  # type: ignore[method-assign]
+    return manager
+
+
+def _forecast_at_may_12(manager: BatterySystemManager) -> list[float]:
+    with patch("core.bess.battery_system_manager.time_utils") as mock_tu:
+        mock_tu.today.return_value = datetime(2026, 5, 12, tzinfo=TIMEZONE).date()
+        mock_tu.TIMEZONE = TIMEZONE
+        return manager._get_ha_statistics_forecast()
+
+
+class TestHAStatisticsDerivedLoad:
+    """Without a load sensor the profile comes from the energy balance (#730 TODO)."""
+
+    def test_profile_is_derived_from_the_energy_counters(self) -> None:
+        # House draws 1 kWh/h; solar 2 kWh at noon, of which 1 kWh charges the
+        # battery; the battery returns 1 kWh at 18:00 and nothing is imported then.
+        solar = [0.0] * 24
+        solar[12] = 2.0
+        grid_import = [1.0] * 24
+        grid_import[12] = 0.0
+        grid_import[18] = 0.0
+        charged = [0.0] * 24
+        charged[12] = 1.0
+        discharged = [0.0] * 24
+        discharged[18] = 1.0
+        manager = _create_manager_without_load_sensor(
+            {
+                "sensor.solar_total": _make_hourly_stats(solar),
+                "sensor.import_total": _make_hourly_stats(grid_import),
+                "sensor.export_total": _make_hourly_stats([0.0] * 24),
+                "sensor.battery_charged_total": _make_hourly_stats(charged),
+                "sensor.battery_discharged_total": _make_hourly_stats(discharged),
+            }
+        )
+
+        result = _forecast_at_may_12(manager)
+
+        assert result == pytest.approx([0.25] * 96)
+
+    def test_an_unmapped_counter_is_named_in_the_error(self) -> None:
+        manager = _create_manager_without_load_sensor({})
+        manager.controller.sensors = {
+            k: v for k, v in COUNTER_SENSORS.items() if k != "lifetime_battery_charged"
+        }
+
+        with pytest.raises(HAStatisticsUnavailableError, match="battery_charged"):
+            _forecast_at_may_12(manager)
+
+    def test_a_mapped_load_sensor_still_takes_precedence(self) -> None:
+        manager = _create_manager_without_load_sensor(
+            {"sensor.load_energy_total": _make_hourly_stats([2.0] * 24)}
+        )
+        manager.controller.sensors = {
+            **COUNTER_SENSORS,
+            "lifetime_load_consumption": "sensor.load_energy_total",
+        }
+
+        result = _forecast_at_may_12(manager)
+
+        assert result == pytest.approx([0.5] * 96)

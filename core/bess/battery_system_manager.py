@@ -28,6 +28,7 @@ from .dp_battery_algorithm import (
     print_optimization_results,
 )
 from .dp_schedule import DPSchedule
+from .energy_balance import LOAD_BALANCE_COUNTERS, derive_hourly_load_changes
 from .entsoe_source import EntsoeSource
 from .exceptions import (
     ConsumptionOverlayError,
@@ -101,6 +102,10 @@ logger = logging.getLogger(__name__)
 # and every check reads one HA entity state, so a per-hour cadence is ample
 # and forty times cheaper than checking on every 15-minute tick.
 _POWER_DOWN_OCTOPOINTS_CHECK_INTERVAL = timedelta(hours=1)
+
+# Statistic id reported for a load history derived from the energy counters,
+# which has no single recorder statistic of its own.
+DERIVED_LOAD_STATISTIC_ID = "derived:energy_balance"
 # How many of the most recent persisted DailyViewStore days to re-check for
 # an unresolved (None) rewarded_octopoints record. Octopus settles within
 # days of a session, not weeks, so this comfortably covers the lag while
@@ -1899,6 +1904,50 @@ class BatterySystemManager:
 
         return statistic_id, stats
 
+    def _fetch_derived_load_change_stats(
+        self, start_dt: datetime, end_dt: datetime
+    ) -> list[dict]:
+        """Hourly house load derived from the five lifetime energy counters.
+
+        For platforms with no load register (Huawei without EMMA, SolaX
+        native): the same energy balance the live lifetime-load reading uses,
+        applied to each counter's recorder history, so the forecast has the
+        counters' full history from day one.
+
+        Raises:
+            HAStatisticsUnavailableError: a counter is not mapped, so neither
+                a load sensor nor the balance is available.
+        """
+        missing = [
+            key
+            for key in LOAD_BALANCE_COUNTERS.values()
+            if not self.controller.is_sensor_configured(key)
+        ]
+        if missing:
+            raise HAStatisticsUnavailableError(
+                "ha_statistics strategy requires the 'lifetime_load_consumption' "
+                "sensor, or all of solar, grid import, grid export, battery "
+                "charged and battery discharged lifetime sensors, configured in "
+                f"the Sensors tab (missing: {', '.join(missing)})"
+            )
+
+        changes_by_input: dict[str, list[dict]] = {}
+        for name, key in LOAD_BALANCE_COUNTERS.items():
+            entity_id, _ = self.controller._resolve_entity_id(key)
+            _, changes_by_input[name] = self._fetch_recorder_change_stats(
+                entity_id, start_dt, end_dt
+            )
+
+        stats, clamped_hours = derive_hourly_load_changes(changes_by_input)
+        if clamped_hours:
+            logger.warning(
+                "Derived hourly load was negative and clamped to 0 for %d/%d "
+                "hours (lifetime counters disagree for those hours)",
+                clamped_hours,
+                len(stats),
+            )
+        return stats
+
     def _fetch_ha_statistics_raw(self) -> tuple[str, list[dict]]:
         """Resolve the load-consumption statistic_id and fetch its raw 7-day stats.
 
@@ -1924,21 +1973,6 @@ class BatterySystemManager:
         """
         from datetime import time
 
-        # Resolve entity_id via controller's canonical resolution path
-        try:
-            target_sensor, _ = self._controller._resolve_entity_id(
-                "lifetime_load_consumption"
-            )
-        except ValueError as e:
-            raise HAStatisticsUnavailableError(
-                "ha_statistics strategy requires 'lifetime_load_consumption' sensor "
-                "configured in the Sensors tab"
-            ) from e
-
-        # HA statistic_ids use the full entity_id with 'sensor.' prefix
-        if not target_sensor.startswith("sensor."):
-            target_sensor = f"sensor.{target_sensor}"
-
         today_date = time_utils.today()
         start_date = today_date - timedelta(days=7)
         tz = time_utils.TIMEZONE
@@ -1946,9 +1980,20 @@ class BatterySystemManager:
         start_dt = datetime.combine(start_date, time(0, 0), tzinfo=tz)
         end_dt = datetime.combine(today_date, time(0, 0), tzinfo=tz)
 
-        statistic_id, stats = self._fetch_recorder_change_stats(
-            target_sensor, start_dt, end_dt
-        )
+        if self.controller.is_sensor_configured("lifetime_load_consumption"):
+            target_sensor, _ = self.controller._resolve_entity_id(
+                "lifetime_load_consumption"
+            )
+            # HA statistic_ids use the full entity_id with 'sensor.' prefix
+            if not target_sensor.startswith("sensor."):
+                target_sensor = f"sensor.{target_sensor}"
+            statistic_id, stats = self._fetch_recorder_change_stats(
+                target_sensor, start_dt, end_dt
+            )
+        else:
+            target_sensor = DERIVED_LOAD_STATISTIC_ID
+            statistic_id = DERIVED_LOAD_STATISTIC_ID
+            stats = self._fetch_derived_load_change_stats(start_dt, end_dt)
         if not stats:
             raise HAStatisticsUnavailableError(
                 f"No statistics data returned for {target_sensor} "

@@ -31,6 +31,14 @@ export interface HomeForm {
   peakShavingFloorKw: number;
 }
 
+const LOAD_BALANCE_COUNTER_KEYS = [
+  'lifetime_solar_energy',
+  'lifetime_import_from_grid',
+  'lifetime_export_to_grid',
+  'lifetime_battery_charged',
+  'lifetime_battery_discharged',
+];
+
 const WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 function dayPicker(days: number[], onChange: (_: number[]) => void) {
@@ -140,7 +148,10 @@ interface Props {
 }
 
 export function HomeFormSection({ form, onChange, sensors, realtimeFuseGuardSupported }: Props) {
-  const haStatsSensorConfigured = Boolean(sensors?.['lifetime_load_consumption']);
+  // Without a load sensor the backend derives load from these five counters
+  // (core/bess/energy_balance.py LOAD_BALANCE_COUNTERS).
+  const haStatsSensorConfigured = Boolean(sensors?.['lifetime_load_consumption'])
+    || LOAD_BALANCE_COUNTER_KEYS.every(key => Boolean(sensors?.[key]));
   const avgGridImportSensorConfigured = Boolean(sensors?.['48h_avg_grid_import']);
   const localLoadSensorConfigured = Boolean(sensors?.['local_load_power']);
   const chargeRateSensorConfigured = Boolean(sensors?.['battery_charging_power_rate']);
@@ -178,7 +189,8 @@ export function HomeFormSection({ form, onChange, sensors, realtimeFuseGuardSupp
         )}
         {!haStatsSensorConfigured && (
           <p className="text-xs text-amber-600 dark:text-amber-400 pt-1">
-            HA Statistics requires the <strong>Lifetime Load Consumption</strong> sensor to be
+            HA Statistics requires the <strong>Lifetime Load Consumption</strong> sensor, or the lifetime
+            solar, grid import/export and battery charged/discharged sensors to derive it from, to be
             configured in the <strong>Sensors</strong> tab.
           </p>
         )}
