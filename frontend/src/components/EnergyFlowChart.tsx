@@ -161,11 +161,11 @@ const CustomTooltip = ({ active, payload, label, resolution }: any) => {
 };export const EnergyFlowChart: React.FC<{
   dailyViewData: HourlyData[];
   tomorrowData?: HourlyData[] | null;
-  currentHour: number;
+  currentHour: number | null; // null for a historical day
   resolution: DataResolution;
   showSellPrice: boolean;
   onShowSellPriceChange: (show: boolean) => void;
-}> = ({ dailyViewData, tomorrowData, resolution, showSellPrice, onShowSellPriceChange }) => {
+}> = ({ dailyViewData, tomorrowData, currentHour, resolution, showSellPrice, onShowSellPriceChange }) => {
   
   // Helper function to get currency unit from price data
   const getCurrencyUnit = () => {
@@ -672,6 +672,16 @@ const CustomTooltip = ({ active, payload, label, resolution }: any) => {
                 dot={false}
                 name="Sell Price"
                 connectNulls={false}
+              />
+            )}
+
+            {currentHour !== null && (
+              <ReferenceLine
+                x={currentHour}
+                stroke={isDarkMode ? '#ffffff' : '#111827'}
+                strokeWidth={2}
+                ifOverflow="hidden"
+                label={{ value: 'Now', position: 'insideTopLeft', fontSize: 11, fill: colors.text }}
               />
             )}
           </ComposedChart>

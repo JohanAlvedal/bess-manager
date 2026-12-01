@@ -9,9 +9,10 @@ interface BatteryLevelChartProps {
   tomorrowData?: HourlyData[] | null;
   settings: any; // Adjust type as needed
   resolution: DataResolution;
+  currentHour: number | null; // null for a historical day
 }
 
-export const BatteryLevelChart: React.FC<BatteryLevelChartProps> = ({ hourlyData, tomorrowData, resolution }) => {
+export const BatteryLevelChart: React.FC<BatteryLevelChartProps> = ({ hourlyData, tomorrowData, resolution, currentHour }) => {
   // Reactive dark mode detection — observes class changes on <html> to match Tailwind's 'class' strategy
   const [isDarkMode, setIsDarkMode] = useState(
     document.documentElement.classList.contains('dark')
@@ -209,6 +210,11 @@ export const BatteryLevelChart: React.FC<BatteryLevelChartProps> = ({ hourlyData
   const lastTodayIdx = chartData.findIndex(d => d.isTomorrow);
   const firstPredictedHour = firstPredictedIdx > -1 ? chartData[firstPredictedIdx].hour : null;
   const lastTodayHour = lastTodayIdx > -1 ? chartData[lastTodayIdx - 1]?.hour : maxHourValue;
+
+  // The x-axis here is categorical, so a ReferenceLine only renders on an
+  // existing data x-value — snap "now" to the nearest period boundary.
+  const periodsPerHour = resolution === 'quarter-hourly' ? 4 : 1;
+  const nowX = currentHour === null ? null : Math.round(currentHour * periodsPerHour) / periodsPerHour;
 
   const maxAction = Math.max(
     ...chartData.map(d => (d.solarCharging || 0) + (d.gridCharging || 0)),
@@ -412,6 +418,16 @@ export const BatteryLevelChart: React.FC<BatteryLevelChartProps> = ({ hourlyData
               dot={false}
               connectNulls={false}
             />
+
+            {nowX !== null && (
+              <ReferenceLine
+                x={nowX}
+                yAxisId="left"
+                stroke={isDarkMode ? '#ffffff' : '#111827'}
+                strokeWidth={2}
+                label={{ value: 'Now', position: 'insideTopLeft', fontSize: 11, fill: colors.text }}
+              />
+            )}
           </ComposedChart>
         </ResponsiveContainer>
       </div>

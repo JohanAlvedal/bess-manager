@@ -444,7 +444,7 @@ export default function DashboardPage({
               <EnergyFlowChart
                 dailyViewData={dashboardData.hourlyData as any}
                 tomorrowData={dashboardData.tomorrowData as any}
-                currentHour={currentHour}
+                currentHour={isHistorical ? null : currentHour}
                 resolution={dataResolution}
                 showSellPrice={showSellPrice}
                 onShowSellPriceChange={setShowSellPrice}
@@ -459,6 +459,7 @@ export default function DashboardPage({
                 tomorrowData={dashboardData.tomorrowData as any}
                 settings={settings}
                 resolution={dataResolution}
+                currentHour={isHistorical ? null : currentHour}
               />
             </div>
           </div>
