@@ -70,7 +70,7 @@ The built-in AI Analyst explains every decision in plain language: *"why did the
 | **Resolution** | 15-minute granularity (Nordpool) or 30-minute (Octopus) |
 | **Solar aware** | Integrates solar forecast to maximize self-consumption |
 | **Battery protection** | Models cycle degradation cost — won't chase marginal gains that wear out your battery |
-| **Fuse protection** | Plans schedules to keep grid import within your main fuse's limit, and on inverters with charge-rate control (Growatt MIN/TOU) also throttles charging against real-time phase current |
+| **Fuse protection** | Plans schedules to keep grid import (and optionally export) within your main fuse's limit, and on inverters with charge-rate control (Growatt MIN/TOU) also throttles charging against real-time phase current |
 | **Time-of-day grid tariffs** | Hourly grid transport fees (e.g. Danish DSOs), with optional summer/winter profiles, priced into every buy decision |
 | **Peak shaving** | Cap grid import during a configured time window, independent of price — for capacity/demand tariffs |
 | **EV aware** | Automatically pauses battery discharge when your EV is charging |
@@ -98,7 +98,7 @@ Setup details per platform: **[Inverter platforms](https://johanzander.github.io
 [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fjohanzander%2Fbess-manager)
 
 1. Add the repository — click the button above, or go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories** and add `https://github.com/johanzander/bess-manager`
-2. Find **BESS Battery Manager** in the store, click **Install**, then **Start**
+2. Find **BESS Manager** in the store, click **Install**, then **Start**
 3. Open the web UI and follow the setup wizard
 
 Full instructions: **[Installation guide](https://johanzander.github.io/bess-manager/INSTALLATION/)**
