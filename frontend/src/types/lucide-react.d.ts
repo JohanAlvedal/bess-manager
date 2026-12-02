@@ -39,4 +39,7 @@ declare module 'lucide-react' {
   export const Eye: FC<IconProps>;
   export const Table2: FC<IconProps>;
   export const Download: FC<IconProps>;
+  export const Copy: FC<IconProps>;
+  export const Pause: FC<IconProps>;
+  export const Play: FC<IconProps>;
 }

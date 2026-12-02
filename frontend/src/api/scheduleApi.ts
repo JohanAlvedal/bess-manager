@@ -263,6 +263,11 @@ export const fetchSavingsHistoryDiskUsage = async (): Promise<SavingsHistoryDisk
   return response.data;
 };
 
+export const fetchLogTail = async (lines: number): Promise<string> => {
+  const response = await api.get('/api/logs', { params: { lines }, responseType: 'text' });
+  return response.data;
+};
+
 export const clearSavingsHistory = async (): Promise<SavingsHistoryDiskUsage> => {
   const response = await api.delete('/api/savings/history');
   return response.data;

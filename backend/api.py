@@ -2768,6 +2768,28 @@ async def _inverter_schedule_view_for_export() -> dict:
         return {"error": str(e.detail)}
 
 
+@router.get("/api/logs")
+async def get_logs(lines: int = Query(500, ge=1, le=5000)):
+    """Return the last `lines` lines of today's add-on log as plain text.
+
+    Backs the Logs card in Settings → System, so users can read the log without
+    going through the Home Assistant add-on page.
+    """
+    from collections import deque
+
+    import log_config
+    from fastapi.responses import PlainTextResponse
+
+    today = time_utils.now().strftime("%Y-%m-%d")
+    log_file = log_config.LOG_DIR / f"bess-{today}.log"
+    if not log_file.exists():
+        raise HTTPException(status_code=404, detail=f"Log file not found: {log_file}")
+
+    with open(log_file) as f:
+        tail = deque(f, maxlen=lines)
+    return PlainTextResponse("".join(tail))
+
+
 @router.get("/api/export-debug-data")
 async def export_debug_data(compact: bool = True):
     """Export comprehensive debug data as markdown report.

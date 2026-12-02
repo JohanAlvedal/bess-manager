@@ -16,6 +16,7 @@ import type { InverterForm } from '../components/settings/SensorConfigSection';
 import { AIAnalystSettings } from '../components/settings/AIAnalystSettings';
 import type { AIAnalystForm } from '../components/settings/AIAnalystSettings';
 import { SavingsHistorySection } from '../components/settings/SavingsHistorySection';
+import { LogsSection } from '../components/settings/LogsSection';
 import { emptyPerPlatformSensors, getActiveSensorsFlat } from '../lib/sensorDefinitions';
 import type { PerPlatformSensors } from '../lib/sensorDefinitions';
 
@@ -901,6 +902,8 @@ const SettingsPage: React.FC = () => {
                 <SavingsHistorySection />
                 <SystemHealthComponent />
               </div>
+
+              <LogsSection />
             </div>
           )}
         </>
