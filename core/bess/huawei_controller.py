@@ -28,7 +28,7 @@ every period and stopped when the export ends.
 import logging
 import re
 from datetime import datetime
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from . import time_utils
 from .dp_schedule import DPSchedule
@@ -36,6 +36,9 @@ from .exceptions import SystemConfigurationError
 from .execution_model import LOAD_SUPPORT_UNMODELLED
 from .inverter_controller import InverterController
 from .settings import BatterySettings
+
+if TYPE_CHECKING:
+    from .ha_api_controller import HomeAssistantAPIController
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +235,8 @@ class HuaweiController(InverterController):
 
         target = EXCESS_PV_FED_TO_GRID if block_passive_charging else EXCESS_PV_CHARGE
         current = controller.get_huawei_excess_pv_mode()
+        if current is None:
+            return False, "excess PV select has no state — not written"
         if current == target:
             return True, ""
 
@@ -285,24 +290,6 @@ class HuaweiController(InverterController):
 
         return blocks
 
-    def _enforce_period_limit(self, blocks: list[dict]) -> list[dict]:
-        """Enforce MAX_TOU_PERIODS by dropping shortest blocks."""
-        if len(blocks) <= self.MAX_TOU_PERIODS:
-            return blocks
-
-        logger.warning(
-            "HUAWEI PERIOD LIMIT EXCEEDED: %d blocks, maximum is %d — dropping shortest",
-            len(blocks),
-            self.MAX_TOU_PERIODS,
-        )
-
-        def block_duration(b: dict) -> int:
-            return b["end_period"] - b["start_period"] + 1
-
-        sorted_by_duration = sorted(blocks, key=block_duration, reverse=True)
-        kept = sorted_by_duration[: self.MAX_TOU_PERIODS]
-        return sorted(kept, key=lambda b: b["start_period"])
-
     def _blocks_to_period_dicts(self, blocks: list[dict]) -> list[dict]:
         """Convert period blocks to time-string dicts with charge/discharge flag."""
         result = []
@@ -327,14 +314,16 @@ class HuaweiController(InverterController):
             )
         return result
 
-    def _build_candidate(self, intents: list[str]) -> list[dict]:
+    def _build_candidate(self, intents: list[str], current_period: int) -> list[dict]:
         """Compute the Huawei period list for ``intents``, without mutating self.
 
         Shared by apply_intents (commits onto self) and evaluate_intents
         (diffs against self's current state).
         """
         blocks = self._group_huawei_periods(intents)
-        blocks = self._enforce_period_limit(blocks)
+        blocks = self._enforce_period_limit(
+            blocks, self.MAX_TOU_PERIODS, current_period
+        )
         periods = self._blocks_to_period_dicts(blocks)
 
         logger.info("Huawei periods built: %d period(s)", len(periods))
@@ -365,11 +354,11 @@ class HuaweiController(InverterController):
             for idx, p in enumerate(periods)
         ]
 
-    def _build_huawei_periods(self) -> None:
+    def _build_huawei_periods(self, current_period: int) -> None:
         """Unchanged public behavior: mutates self._periods/self.tou_intervals
         from self.strategic_intents. Delegates to _build_candidate, shared
         with apply_intents/evaluate_intents."""
-        self._periods = self._build_candidate(self.strategic_intents)
+        self._periods = self._build_candidate(self.strategic_intents, current_period)
         self.tou_intervals = self._periods_to_tou_intervals(self._periods)
 
     def apply_intents(self, schedule: DPSchedule, current_period: int = 0) -> None:
@@ -379,7 +368,7 @@ class HuaweiController(InverterController):
         self.strategic_intents = schedule.original_dp_results["strategic_intent"]
         self.current_schedule = schedule
 
-        self._build_huawei_periods()
+        self._build_huawei_periods(current_period)
 
     # ── Hardware interface ────────────────────────────────────────────────
 
@@ -466,8 +455,10 @@ class HuaweiController(InverterController):
                 non-empty working-mode option list with no supported Time Of
                 Use option (stock ``time_of_use_luna2000`` or EMMA's
                 ``Time Of Use``) — i.e. it's an LG RESU battery, not supported.
+            RuntimeError: If any write failed, after every write was attempted.
         """
         writes = 0
+        failures: list[str] = []
 
         # Read before writing anything. The read raises rather than reporting
         # an empty list, so ordering decides what a failed read leaves behind:
@@ -506,6 +497,7 @@ class HuaweiController(InverterController):
                     writes += 1
                 except Exception as e:
                     logger.error("FAILED: set_huawei_working_mode: %s", e)
+                    failures.append(f"set_huawei_working_mode: {e}")
 
         has_charge_period = any(p["flag"] == "+" for p in self._periods)
         try:
@@ -513,6 +505,7 @@ class HuaweiController(InverterController):
             writes += 1
         except Exception as e:
             logger.error("FAILED: set_grid_charge: %s", e)
+            failures.append(f"set_grid_charge: {e}")
 
         if hardware_periods is not None and hardware_periods == self._periods:
             logger.info(
@@ -520,15 +513,26 @@ class HuaweiController(InverterController):
                 "— no write",
                 len(self._periods),
             )
-            return writes, 0
+        else:
+            periods_text = self._periods_to_text()
+            logger.info("HUAWEI HARDWARE: Writing %d TOU period(s)", len(self._periods))
+            try:
+                controller.write_huawei_tou_periods(periods_text)
+                writes += 1
+            except Exception as e:
+                logger.error("FAILED: write_huawei_tou_periods: %s", e)
+                failures.append(f"write_huawei_tou_periods: {e}")
 
-        periods_text = self._periods_to_text()
-        logger.info("HUAWEI HARDWARE: Writing %d TOU period(s)", len(self._periods))
-        try:
-            controller.write_huawei_tou_periods(periods_text)
-            writes += 1
-        except Exception as e:
-            logger.error("FAILED: write_huawei_tou_periods: %s", e)
+        if failures:
+            # apply_intents has already moved this controller's model to the
+            # new plan, and evaluate_intents compares against that model — a
+            # swallowed failure would read as "schedules match" every cycle
+            # after, leaving the battery on the old periods (#916). Raising
+            # makes battery_system_manager._apply_schedule set
+            # _hardware_write_pending and retry the whole sync next cycle.
+            raise RuntimeError(
+                f"{len(failures)} Huawei write(s) failed: {'; '.join(failures)}"
+            )
 
         return writes, 0
 
@@ -606,7 +610,7 @@ class HuaweiController(InverterController):
         """Compare Huawei periods a candidate schedule would produce against
         what's currently applied."""
         candidate_intents = schedule.original_dp_results["strategic_intent"]
-        new = self._build_candidate(candidate_intents)
+        new = self._build_candidate(candidate_intents, current_period)
         current = self._periods
 
         if len(current) != len(new):
@@ -754,24 +758,14 @@ class HuaweiController(InverterController):
                     "an energy manager that owns the mode."
                 )
             )
-            return [
+            return self._battery_control_health(
+                controller,
                 {
-                    "name": "Battery Control (Huawei LUNA2000)",
-                    "description": (
-                        "Controls Huawei battery TOU schedule via set_tou_periods"
-                    ),
-                    "required": True,
+                    "component": "Huawei working mode (select)",
                     "status": status,
-                    "checks": [
-                        {
-                            "component": "Huawei working mode (select)",
-                            "status": status,
-                            "message": message,
-                        }
-                    ],
-                    "last_run": datetime.now().isoformat(),
-                }
-            ]
+                    "message": message,
+                },
+            )
 
         try:
             mode = controller.get_huawei_working_mode()
@@ -781,29 +775,75 @@ class HuaweiController(InverterController):
                     "status": "OK",
                     "message": f"Connected — current mode={mode}",
                 }
-                overall_status = "OK"
             else:
                 check = {
                     "component": "Huawei working mode (select)",
                     "status": "ERROR",
                     "message": "Entity returned no state — check sensor config",
                 }
-                overall_status = "ERROR"
         except Exception as e:
             check = {
                 "component": "Huawei working mode (select)",
                 "status": "ERROR",
                 "message": f"Read failed: {e}",
             }
-            overall_status = "ERROR"
 
+        return self._battery_control_health(controller, check)
+
+    def _battery_control_health(
+        self, controller: "HomeAssistantAPIController", working_mode_check: dict
+    ) -> list:
+        """Combine the working-mode check with the excess-PV select check.
+
+        The overall status is the worst of the two; an unmapped select is
+        SKIPPED, which shows in System Health without lowering it (#925).
+        """
+        checks = [working_mode_check, self._excess_pv_check(controller)]
+        statuses = {c["status"] for c in checks}
+        overall = next(s for s in ("ERROR", "WARNING", "OK") if s in statuses)
         return [
             {
                 "name": "Battery Control (Huawei LUNA2000)",
                 "description": "Controls Huawei battery TOU schedule via set_tou_periods",
                 "required": True,
-                "status": overall_status,
-                "checks": [check],
+                "status": overall,
+                "checks": checks,
                 "last_run": datetime.now().isoformat(),
             }
         ]
+
+    def _excess_pv_check(self, controller: "HomeAssistantAPIController") -> dict:
+        component = "Huawei excess PV use (select)"
+        if not controller.is_sensor_configured("huawei_excess_pv_mode"):
+            # Optional and unmapped: SKIPPED, the codebase's status for an
+            # intentionally unconfigured sensor — visible in System Health,
+            # but it does not lower Battery Control or raise the dashboard
+            # banner on installs that never had the select (#925).
+            is_managed_install = controller.service_domain != DEFAULT_SERVICE_DOMAIN
+            return {
+                "component": component,
+                "status": "SKIPPED",
+                "message": (
+                    "Not configured — expected on EMMA-managed installs, which "
+                    "expose no excess-PV select."
+                    if is_managed_install
+                    else (
+                        "Not configured — BESS cannot send PV surplus to the "
+                        "grid, so SOLAR_EXPORT and discharge periods may charge "
+                        "the battery instead. Map the battery's 'Excess PV "
+                        "energy use in TOU' select in Settings."
+                    )
+                ),
+            }
+        option = controller.get_huawei_excess_pv_mode()
+        if option is None:
+            return {
+                "component": component,
+                "status": "WARNING",
+                "message": "Entity returned no state — check sensor config",
+            }
+        return {
+            "component": component,
+            "status": "OK",
+            "message": f"Connected — current option={option}",
+        }

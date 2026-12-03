@@ -698,8 +698,9 @@ configured.
   SolaX native, Huawei and Solis no monitor runs, so this cap is the only fuse
   protection. It plans against *forecast* load, so an unforecast load (an EV,
   a sauna) can push real import past the fuse. `safety_margin` (default 1.0)
-  is the user's only headroom there; ~0.7 is the advice. Health reports
-  `WARNING` in that state, never `OK`.
+  is the user's only headroom there; ~0.7 is the advice. The Fuse Protection
+  card in Settings warns about it; System Health reports it as `OK` with a
+  "Planning-only" note, not `WARNING`, so it raises no dashboard banner (#911).
 - **Runtime monitor mechanics (#816, #877)**: `HomePowerMonitor` runs every
   minute. The phase-current sensors are grid-side meters, so while the battery
   grid-charges they read house load *plus* the battery's own draw. The monitor
@@ -735,9 +736,23 @@ configured.
   (`HomeSettings.__post_init__` raises if `power_monitoring_enabled` is set
   with non-positive `max_fuse_current`/`voltage`/`safety_margin`), never a
   silent no-op inside the DP — matches `BatterySettings.__post_init__`'s
-  existing validation pattern for `inverter_max_ac_power_kw`.
-- **Out of scope**: export-side/feed-in capacity limits (a different
-  regulatory concept), and any change to `HomePowerMonitor`'s own runtime
+  existing validation pattern for `inverter_max_ac_power_kw`. The Settings
+  PATCH and wizard save paths run these invariants *before* persisting and
+  reject with 422, so a refused value never reaches `bess_settings.json`
+  (where it would fail every later startup, #917).
+- **Export cap, opt-in (#910)**: a fuse trips on current in either
+  direction, so with `HomeSettings.fuse_limits_export` set the same
+  per-period limit bounds `grid_exported` (battery plus solar export), via
+  `period_export_caps_kwh`. It is off by default because some users enter a
+  grid operator's import-only limit in the fuse fields and must keep
+  exporting above it (Settings: "Also limit export to the fuse"). It is filtered right
+  after the import cap, before the minimum export, with the same "constrain,
+  never raise" floor: a solar surplus a full battery cannot absorb still
+  exports. Peak-shaving and Power Down session caps stay import-only. Every
+  discharge candidate is a lattice step, so the written rate delivers exactly
+  the capped plan and nothing rounds it over the fuse.
+- **Out of scope**: regulatory feed-in limits (a grid operator's export
+  ceiling below the fuse), and any change to `HomePowerMonitor`'s own runtime
   behavior — it remains the real-time safety net; this constraint just makes
   the *plan* agree with it.
 
