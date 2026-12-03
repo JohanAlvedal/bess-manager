@@ -14,6 +14,7 @@ All user-facing settings should be configured and overridden via config.yaml:
 For production configuration, all user-facing values must be properly configured in config.yaml.
 """
 
+import copy
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import Any
@@ -271,6 +272,9 @@ class HomeSettings:
     currency: str = DEFAULT_CURRENCY
     consumption_strategy: str = "fixed"
     power_monitoring_enabled: bool = False
+    # Also cap grid export at the fuse limit (#910). Opt-in: some users set
+    # the fuse fields to a grid operator's import-only limit and export above it.
+    fuse_limits_export: bool = False
     managed_load_sensors: list[str] = field(default_factory=list)
 
     def __post_init__(self):
@@ -334,6 +338,20 @@ class HomeSettings:
             self.power_monitoring_enabled = home_config["power_monitoring_enabled"]
             self.__post_init__()
         return self
+
+
+def check_settings_update(
+    current: BatterySettings | HomeSettings, updates: dict[str, Any]
+) -> None:
+    """Raise exactly what ``current.update(**updates)`` would raise, without
+    modifying ``current``.
+
+    Lets a caller reject an update before persisting it. The invariants stay
+    declared only in the model's ``__post_init__``; this runs them on a copy.
+    A value persisted before being checked survives the rejection and makes
+    every later startup fail on the same invariant (#917).
+    """
+    copy.deepcopy(current).update(**updates)
 
 
 @dataclass

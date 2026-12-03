@@ -75,6 +75,127 @@ class TestScheduleBuilding:
         assert len(controller._periods) <= HuaweiController.MAX_TOU_PERIODS
 
 
+# The reporter's day in #926 (debug bundle 2026-11-24 23:15, Inverter Schedule
+# View): every non-IDLE run as (first period, last period, intent). It groups
+# into 18 Huawei blocks against 14 slots.
+REPORTER_DAY_926 = [
+    (12, 12, "GRID_CHARGING"),  # 03:00
+    (16, 16, "GRID_CHARGING"),  # 04:00
+    (20, 20, "GRID_CHARGING"),  # 05:00
+    (22, 22, "GRID_CHARGING"),  # 05:30
+    (24, 24, "GRID_CHARGING"),  # 06:00
+    (27, 27, "LOAD_SUPPORT"),  # 06:45
+    (28, 28, "GRID_CHARGING"),  # 07:00
+    (30, 30, "GRID_CHARGING"),  # 07:30
+    (32, 32, "GRID_CHARGING"),  # 08:00
+    (34, 35, "GRID_CHARGING"),  # 08:30-08:59
+    (37, 43, "LOAD_SUPPORT"),  # 09:15-10:59
+    (45, 47, "LOAD_SUPPORT"),  # 11:15-11:59
+    (50, 75, "LOAD_SUPPORT"),  # 12:30-18:59
+    (77, 79, "LOAD_SUPPORT"),  # 19:15-19:59
+    (81, 86, "LOAD_SUPPORT"),  # 20:15-21:44
+    (89, 90, "LOAD_SUPPORT"),  # 22:15-22:44
+    (92, 92, "LOAD_SUPPORT"),  # 23:00 -- the block the battery never got
+    (94, 94, "GRID_CHARGING"),  # 23:30
+]
+
+# What the EMMA held at 23:00 (reporter's readback == BESS's last write).
+REPORTER_HARDWARE_926 = [
+    "03:00-03:14/1234567/+",
+    "04:00-04:14/1234567/+",
+    "05:00-05:14/1234567/+",
+    "05:30-05:44/1234567/+",
+    "06:00-06:14/1234567/+",
+    "06:45-06:59/1234567/-",
+    "07:00-07:14/1234567/+",
+    "08:30-08:59/1234567/+",
+    "09:15-10:59/1234567/-",
+    "11:15-11:59/1234567/-",
+    "12:30-18:59/1234567/-",
+    "19:15-19:59/1234567/-",
+    "20:15-21:44/1234567/-",
+    "22:15-22:44/1234567/-",
+]
+
+
+def reporter_day_926() -> list[str]:
+    intents = ["IDLE"] * 96
+    for first, last, intent in REPORTER_DAY_926:
+        for p in range(first, last + 1):
+            intents[p] = intent
+    return intents
+
+
+class TestPeriodLimitKeepsWhatIsRunningNow:
+    """#926: with more blocks than slots, the block running now (and the next
+    ones) must win the slots, not blocks that already ended this morning.
+
+    These assert the period list handed to the EMMA, not realized flows: the
+    plan-faithfulness simulator models Growatt MIN only, so no execution model
+    exists for a Huawei TOU list. The list IS the command Huawei acts on: it
+    discharges only inside a '-' period, so a missing period is a battery that
+    sits idle."""
+
+    def test_active_discharge_block_is_programmed_at_23(
+        self, controller: HuaweiController
+    ) -> None:
+        controller.apply_intents(
+            make_schedule_mock(reporter_day_926()), current_period=92
+        )
+
+        programmed = {
+            (p["start_time"], p["end_time"], p["flag"]) for p in controller._periods
+        }
+        assert ("23:00", "23:14", "-") in programmed
+        assert ("23:30", "23:44", "+") in programmed
+        assert len(controller._periods) == HuaweiController.MAX_TOU_PERIODS
+
+    def test_hardware_missing_the_active_block_is_rewritten(
+        self, controller: HuaweiController
+    ) -> None:
+        """The reporter's 23:00 cycle said "schedules match" and wrote nothing,
+        because the candidate had dropped the same block the EMMA lacked."""
+        controller._periods = [
+            HuaweiController._period_from_text(line) for line in REPORTER_HARDWARE_926
+        ]
+
+        differ, _reason = controller.evaluate_intents(
+            make_schedule_mock(reporter_day_926()), current_period=92
+        )
+
+        assert differ
+
+    def test_a_later_block_waits_for_a_slot_and_then_gets_one(
+        self, controller: HuaweiController
+    ) -> None:
+        intents = reporter_day_926()
+        # At midnight the first 14 blocks take every slot: 23:00 waits.
+        controller.apply_intents(make_schedule_mock(intents), current_period=0)
+        starts = [p["start_time"] for p in controller._periods]
+        assert starts[0] == "03:00"
+        assert "23:00" not in starts
+
+        # Once 03:00, 04:00 and 05:00 have ended (now 05:30), 23:00 has a slot.
+        controller.apply_intents(make_schedule_mock(intents), current_period=22)
+        starts = [p["start_time"] for p in controller._periods]
+        assert starts[0] == "05:30"
+        assert "23:00" in starts
+
+    def test_no_rewrite_once_every_remaining_block_fits(
+        self, controller: HuaweiController
+    ) -> None:
+        """Ended blocks keep spare slots, so a block ending is not by itself a
+        reason to rewrite the EMMA."""
+        schedule = make_schedule_mock(reporter_day_926())
+        controller.apply_intents(schedule, current_period=91)
+
+        for period in (92, 93, 94, 95):
+            differ, _reason = controller.evaluate_intents(
+                schedule, current_period=period
+            )
+            assert not differ, f"rewrite requested at period {period}"
+
+
 class TestWriteSchedule:
     def test_write_schedule_sets_working_mode_when_drifted(
         self, controller: HuaweiController
@@ -400,6 +521,105 @@ def run_cycle(
     return differs
 
 
+def run_cycle_with_retry(
+    controller: HuaweiController,
+    inverter: FakeHuaweiInverter,
+    schedule: MagicMock,
+    write_pending: bool,
+) -> bool:
+    """One cycle including battery_system_manager's failed-write retry.
+
+    A pending retry forces the apply without consulting evaluate_intents
+    (_evaluate_schedule_application), and a sync that raises leaves the retry
+    pending (_apply_schedule's except branch). Returns the new pending flag.
+    """
+    if not write_pending:
+        differs, _ = controller.evaluate_intents(schedule)
+        if not differs:
+            return False
+    controller.apply_intents(schedule)
+    try:
+        controller.sync_to_hardware(inverter, 0)
+    except Exception:
+        return True
+    return False
+
+
+class FlakyHuaweiInverter(FakeHuaweiInverter):
+    """A battery whose next writes of a kind fail with HTTP 500, then work."""
+
+    def __init__(self, periods_text: str = "", failing: dict | None = None) -> None:
+        super().__init__(periods_text)
+        self.failing = dict(failing or {})
+        self.grid_charge: bool | None = None
+
+    def _maybe_fail(self, operation: str) -> None:
+        if self.failing.get(operation, 0) > 0:
+            self.failing[operation] -= 1
+            raise RuntimeError(f"500 Server Error: {operation}")
+
+    def write_huawei_tou_periods(self, periods_text: str) -> None:
+        self._maybe_fail("write_huawei_tou_periods")
+        super().write_huawei_tou_periods(periods_text)
+
+    def set_grid_charge(self, enabled: bool) -> None:
+        self._maybe_fail("set_grid_charge")
+        self.grid_charge = enabled
+
+
+class TestFailedWritesAreRetried:
+    """A write the battery rejected must not count as applied (#916).
+
+    evaluate_intents compares the next plan against BESS's own model, which
+    apply_intents has already moved to the new plan. If sync_to_hardware
+    swallows the failure, every later cycle sees "schedules match" and the
+    battery keeps the old periods until the next add-on restart.
+    """
+
+    def test_stale_discharge_is_cleared_after_a_failed_write(
+        self, battery_settings: BatterySettings
+    ) -> None:
+        inverter = FlakyHuaweiInverter(
+            "07:45-07:59/1234567/-", failing={"write_huawei_tou_periods": 1}
+        )
+        controller = restart_against(inverter, battery_settings)
+        idle = make_schedule_mock(make_intents({}))
+
+        pending = run_cycle_with_retry(controller, inverter, idle, False)
+        assert inverter.periods_text == "07:45-07:59/1234567/-"
+        run_cycle_with_retry(controller, inverter, idle, pending)
+
+        assert inverter.read_huawei_tou_periods() == ["00:00-00:14//+"]
+
+    def test_grid_charge_is_set_after_a_failed_write(
+        self, battery_settings: BatterySettings
+    ) -> None:
+        """Fails even when the period write itself succeeds: the battery then
+        holds the charge period with grid charging off, and the retry has to
+        fix the grid-charge switch without rewriting the periods."""
+        inverter = FlakyHuaweiInverter("00:00-00:14//+", failing={"set_grid_charge": 1})
+        controller = restart_against(inverter, battery_settings)
+        charge = make_schedule_mock(make_intents({2: "GRID_CHARGING"}))
+
+        pending = run_cycle_with_retry(controller, inverter, charge, False)
+        run_cycle_with_retry(controller, inverter, charge, pending)
+
+        assert inverter.grid_charge is True
+        assert inverter.write_count == 1
+
+    def test_failed_write_still_attempts_the_other_writes(
+        self, battery_settings: BatterySettings
+    ) -> None:
+        inverter = FlakyHuaweiInverter(failing={"set_grid_charge": 1})
+        controller = HuaweiController(battery_settings=battery_settings)
+        controller.apply_intents(make_schedule_mock(make_intents({2: "GRID_CHARGING"})))
+
+        with pytest.raises(RuntimeError, match="set_grid_charge"):
+            controller.sync_to_hardware(inverter, 0)
+
+        assert inverter.periods_text == "02:00-02:59/1234567/+"
+
+
 class TestTouReadback:
     """Startup readback of the periods already programmed on the battery."""
 
@@ -674,13 +894,19 @@ class FakeExcessPvSelect:
     one, and how often the (NVM-backed) register was rewritten.
     """
 
-    def __init__(self, option: str = "charge", mapped: bool = True) -> None:
+    def __init__(self, option: str | None = "charge", mapped: bool = True) -> None:
         self.option = option
         self.mapped = mapped
         self.write_count = 0
 
     def is_sensor_configured(self, sensor_key: str) -> bool:
-        return sensor_key == "huawei_excess_pv_mode" and self.mapped
+        if sensor_key == "huawei_excess_pv_mode":
+            return self.mapped
+        # Models the select only, not the forcible command: an unmapped status
+        # sensor keeps BATTERY_EXPORT a plain TOU period in these replays.
+        if sensor_key == "huawei_forcible_status":
+            return False
+        return True
 
     def get_huawei_excess_pv_mode(self) -> str | None:
         if not self.mapped:
@@ -714,6 +940,7 @@ def surplus_destination_per_period(
             strategic_intent=intent,
         )
         assert success, error
+        assert select.option is not None
         destinations.append(select.option)
     return destinations
 
@@ -770,6 +997,100 @@ class TestExcessPvFollowsThePlan:
         surplus_destination_per_period(controller, select, intents)
 
         assert select.write_count == 0
+
+    def test_select_without_state_is_not_written_and_fails_the_period(
+        self, controller: HuaweiController
+    ) -> None:
+        """An unavailable select gives no current option to compare against,
+        so writing would break read-compare-write. The period reports the
+        failure instead, and the existing retry path picks it up."""
+        intents = make_intents({11: "SOLAR_EXPORT"})
+        select = FakeExcessPvSelect(option=None)
+        controller.apply_intents(make_schedule_mock(intents))
+        grid_charge, discharge_rate, block = controller.compute_rates_for_period(
+            44, 0.0
+        )
+
+        success, error = controller.apply_period(
+            select, grid_charge, discharge_rate, block, strategic_intent="SOLAR_EXPORT"
+        )
+
+        assert not success
+        assert "no state" in error
+        assert select.write_count == 0
+
+
+class TestCheckHealthReportsExcessPvSelect:
+    """An unmapped excess-PV select leaves SOLAR_EXPORT periods charging the
+    battery. Skipping the write is right, but it must not be silent: the user
+    has to be able to see in System Health why their export periods don't
+    export (#925)."""
+
+    @staticmethod
+    def _ha(
+        excess_pv_mapped: bool,
+        excess_pv_option: str | None = "charge",
+        service_domain: str = "huawei_solar",
+    ) -> MagicMock:
+        ha = MagicMock()
+        ha.service_domain = service_domain
+        ha.is_sensor_configured.side_effect = lambda key: (
+            excess_pv_mapped if key == "huawei_excess_pv_mode" else True
+        )
+        ha.get_huawei_working_mode.return_value = "time_of_use_luna2000"
+        ha.get_huawei_excess_pv_mode.return_value = excess_pv_option
+        return ha
+
+    @staticmethod
+    def _excess_pv_check(result: list) -> dict:
+        return next(c for c in result[0]["checks"] if "excess PV" in c["component"])
+
+    def test_unmapped_select_is_shown_without_lowering_battery_control(
+        self, controller: HuaweiController
+    ) -> None:
+        """Optional and unmapped is SKIPPED — visible in System Health, but an
+        install that never had the select must not get a permanent WARNING
+        and dashboard banner after upgrading."""
+        result = controller.check_health(self._ha(excess_pv_mapped=False))
+
+        assert result[0]["status"] == "OK"
+        check = self._excess_pv_check(result)
+        assert check["status"] == "SKIPPED"
+        assert "SOLAR_EXPORT" in check["message"]
+
+    def test_unmapped_select_on_emma_install_says_it_is_expected(
+        self, controller: HuaweiController
+    ) -> None:
+        result = controller.check_health(
+            self._ha(excess_pv_mapped=False, service_domain="huawei_emma_management")
+        )
+
+        check = self._excess_pv_check(result)
+        assert check["status"] == "SKIPPED"
+        assert "EMMA" in check["message"]
+        assert "SOLAR_EXPORT" not in check["message"]
+
+    def test_mapped_select_reports_ok_with_its_current_option(
+        self, controller: HuaweiController
+    ) -> None:
+        result = controller.check_health(
+            self._ha(excess_pv_mapped=True, excess_pv_option="fed_to_grid")
+        )
+
+        assert result[0]["status"] == "OK"
+        check = self._excess_pv_check(result)
+        assert check["status"] == "OK"
+        assert "fed_to_grid" in check["message"]
+
+    def test_mapped_select_without_state_is_reported_as_warning(
+        self, controller: HuaweiController
+    ) -> None:
+        result = controller.check_health(
+            self._ha(excess_pv_mapped=True, excess_pv_option=None)
+        )
+
+        assert result[0]["status"] == "WARNING"
+        assert self._excess_pv_check(result)["status"] == "WARNING"
 
 
 class FakeForcibleBattery:
