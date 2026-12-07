@@ -9,14 +9,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Added
 
 - **HA Statistics consumption forecast works without a load sensor** — on platforms with no load register (e.g. Huawei without EMMA), the load history is derived from the lifetime solar, grid and battery counters, with full history immediately. ([#940](https://github.com/johanzander/bess-manager/issues/940))
+- **Planned Consumption Changes: grid-only blocks** — mark a block `grid_only: true` and BESS plans no battery discharge during it, so declared EV charging works alongside discharge inhibit. ([#936](https://github.com/johanzander/bess-manager/issues/936))
 - **Documentation website** — the guides are published as a searchable site on GitHub Pages, and the README links to it. ([#942](https://github.com/johanzander/bess-manager/issues/942)) (thanks [@JohanAlvedal](https://github.com/JohanAlvedal))
 - **Huawei: planned battery export actually sells to the grid** — Battery Export periods now force the battery to discharge at the planned power instead of only covering the house. ([#9](https://github.com/JohanAlvedal/bess-manager/pull/9))
 
 ### Fixed
 
+- **System Health flags rejected battery writes** — Battery Control now turns red while the inverter keeps rejecting schedule or setting writes, on every platform, instead of staying OK. ([#953](https://github.com/johanzander/bess-manager/issues/953))
+- **Growatt cloud: schedules reach the inverter again** — setup picked the plant "Total" device, so Home Assistant rejected every schedule write. Affected users: re-run Settings → Sensors → Auto-Configure and save. ([#948](https://github.com/johanzander/bess-manager/issues/948))
 - **A stalled inverter cloud no longer floods Home Assistant with retried writes** — BESS stops re-sending writes HA has not answered and pauses further writes until HA responds again. ([#937](https://github.com/johanzander/bess-manager/issues/937))
 - **Settings hints point to the Integrations tab** — they named a "Sensors" tab that the UI labels Integrations.
 - **Inverter schedule view shows the hours that ran before a re-plan** — after a mid-day re-optimization every earlier hour failed with `'NoneType' object has no attribute 'decision'` and was shown as a placeholder IDLE row. ([#13](https://github.com/JohanAlvedal/bess-manager/pull/13))
+- **The last quarter of each day is now recorded** — the 23:45 quarter is completed from the Home Assistant recorder after midnight instead of staying a prediction, including on daylight-saving days. Both the 23:45 quarter and the first quarter after midnight now take their midnight reading from the recorder, so they need it to keep your energy sensors' history (it does by default); without it the first quarter is left out of the day's actuals and shows in the "Incomplete Historical Data" banner. ([discussion #913](https://github.com/johanzander/bess-manager/discussions/913))
+- **Daylight-saving days read the right recorder history** — the 23- and 25-hour days are no longer cut to 96 quarters, and a restart can no longer leave a day's saved file half-written. ([discussion #913](https://github.com/johanzander/bess-manager/discussions/913))
 
 ## [11.2.0] - 2026-11-27
 

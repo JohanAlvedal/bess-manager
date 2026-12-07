@@ -122,7 +122,31 @@ if [ -n "${RHYTHM_PRS_FILE:-}" ]; then
     prs=$(cat "$RHYTHM_PRS_FILE")
 else
     prs=$(gh pr list --repo "$repo" --state open --limit 100 \
-        --json number,title,isDraft,mergeable,reviewDecision,reviews,author,statusCheckRollup)
+        --json number,title,isDraft,mergeable,reviewDecision,reviews,author,statusCheckRollup,headRefOid,isCrossRepository)
+    # Commits come from their own query, naming only what the verdict-staleness
+    # check reads. gh's `commits` field also expands every commit's authors --
+    # 100 PRs x 100 commits x 100 authors = 1,000,000 nodes, twice GitHub's
+    # limit, so the whole pass died on its first query (#958). This costs ~10k.
+    # Same order as gh pr list, so both see the same 100 PRs.
+    query='query($owner: String!, $name: String!) {
+      repository(owner: $owner, name: $name) {
+        pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
+          nodes { number commits(last: 100) { nodes { commit { oid messageHeadline } } } }
+        }
+      }
+    }'
+    if ! commits=$(gh api graphql -f query="$query" -f owner="$owner" -f name="${repo#*/}"); then
+        echo "RHYTHM: open-PR commit query failed -- no actions computed" >&2
+        exit 1
+    fi
+    # A PR opened between the two queries has no commits entry; `.commits[]?`
+    # below already reads that as "no reviewed commit to compare against".
+    # --slurpfile, not --argjson: either document can exceed ARG_MAX.
+    prs=$(jq -n --slurpfile prs <(printf '%s' "$prs") --slurpfile c <(printf '%s' "$commits") '
+      ($c[0].data.repository.pullRequests.nodes
+       | map({key: (.number | tostring), value: [.commits.nodes[].commit]})
+       | from_entries) as $by_pr
+      | $prs[0] | map(.commits = $by_pr[.number | tostring])')
 fi
 
 actions=$(printf '%s' "$digest" | jq \
@@ -656,21 +680,75 @@ actions=$(printf '%s' "$digest" | jq \
          # back to the LAST non-COMMENTED review. Last, not any -- same staleness
          # trap. COMMENTED is skipped because the bot posts its inline notes as
          # a COMMENTED review before its real verdict (see request-pr-review.sh).
+         #
+         # A VERDICT COVERS THE COMMIT IT WAS GIVEN ON, not the PR (#956).
+         # Commits pushed after it are unreviewed: after an APPROVED they are
+         # not ready to merge, after a CHANGES_REQUESTED they are the fixes and
+         # need reviewing, not another rework. `reviewDecision` cannot say so --
+         # GitHub leaves it at CHANGES_REQUESTED across a push -- so the last
+         # verdict is compared by SHA against the head, which a rebase or a
+         # skewed clock cannot fool the way a timestamp comparison could.
+         #
+         # A MERGE OF MAIN IS NOT NEW CODE. sweep-prs merges main into a BEHIND
+         # branch, and advance-prs push-after-approval rule already holds that
+         # a clean main merge leaves an approval standing -- counting it would
+         # pay for a review of an unchanged diff on every sweep. So only commits
+         # after the reviewed one whose headline is not a merge of main make the
+         # verdict stale. If the reviewed commit is gone from the branch (a
+         # rebase or force-push), nothing shows the new history is only merges,
+         # so any head other than the reviewed commit is stale.
+         #
+         # The last verdict is the last APPROVED or CHANGES_REQUESTED: COMMENTED
+         # and DISMISSED reviews decide nothing.
+         #
+         # The PO fires `request_review` without asking (backlog SKILL.md,
+         # Autonomous spend), so the spend is capped: once a PR carries three
+         # verdicts, the next review is the maintainers call. Verdicts, not
+         # COMMENTED reviews -- the bot posts inline notes as COMMENTED before
+         # its verdict, and a COMMENTED review decides nothing.
+         #
+         # FORK PRS ARE REVIEWED LOCALLY. pr-review.yml refuses them (the bot
+         # runs with repository secrets), so request-pr-review.sh on a fork
+         # ends with nothing reviewed. The local review posts a formal verdict,
+         # so the next pass can read it like any other.
          elif (.isDraft | not)
-         then ([ .reviews[]? | select(.state != "COMMENTED") ] | last | .state?) as $last_verdict
-              | (if .reviewDecision == "CHANGES_REQUESTED" or
-                    (.reviewDecision == "" and $last_verdict == "CHANGES_REQUESTED") or
-                    (.reviewDecision == null and $last_verdict == "CHANGES_REQUESTED")
+         then [ .reviews[]? | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED") ] as $verdict_reviews
+              | ($verdict_reviews | last) as $last_review
+              | ($last_review.state?) as $last_verdict
+              | ([ .commits[]?.oid ] | index($last_review.commit.oid?)) as $reviewed_at
+              | (if $last_review == null then false
+                 elif $reviewed_at == null then $last_review.commit.oid != .headRefOid
+                 else ([ .commits[($reviewed_at + 1):][]
+                         | select(.messageHeadline
+                                  | test("^Merge .*\\bmain\\b|^chore: merge main into ") | not) ]
+                       | length > 0) end) as $verdict_stale
+              | ($verdict_reviews | length) as $verdicts
+              | (if .isCrossRepository
+                 then "/code-review \(.number), then post its verdict as a formal review: scripts/gh-agent.sh --as dev pr review \(.number) --approve|--request-changes --body <findings> — the bot does not review fork PRs"
+                 else "scripts/request-pr-review.sh \(.number) — do NOT merge on the draft flag alone" end) as $review_cmd
+              | (if ($verdict_stale | not)
+                    and (.reviewDecision == "CHANGES_REQUESTED" or
+                         (.reviewDecision == "" and $last_verdict == "CHANGES_REQUESTED") or
+                         (.reviewDecision == null and $last_verdict == "CHANGES_REQUESTED"))
                  then {pr: .number, issue: $issue_no, action: "rework_review",
                        why: "out of draft but the current review asks for changes",
-                       detail: "address the review, then request a fresh one"}
-                 elif .reviewDecision == "APPROVED" or $last_verdict == "APPROVED"
+                       detail: (if .isCrossRepository
+                                then "nothing to do -- the contributor owns the fix on their fork; their next push makes it due for review"
+                                else "address the review, then request a fresh one" end)}
+                 elif ($verdict_stale | not)
+                      and (.reviewDecision == "APPROVED" or $last_verdict == "APPROVED")
                  then {pr: .number, action: "awaiting_maintainer",
                        why: "out of draft and approved",
                        detail: "nothing left but your merge"}
+                 elif $verdicts >= 3
+                 then {pr: .number, action: "escalated",
+                       why: "commits after the last verdict, and \($verdicts) verdicts already spent -- the automatic review budget is 3",
+                       detail: "review it yourself, or decide whether it warrants another automatic round"}
                  else {pr: .number, issue: $issue_no, action: "request_review",
-                       why: "out of draft but never reviewed — Stage 4 has not run",
-                       detail: "scripts/request-pr-review.sh \(.number) — do NOT merge on the draft flag alone"}
+                       why: (if $last_verdict == null
+                             then "out of draft but never reviewed — Stage 4 has not run"
+                             else "commits after the last \($last_verdict) verdict are unreviewed" end),
+                       detail: $review_cmd}
                  end)
          # EVERY REMAINING DRAFT SHAPE ROUTES BY VERDICT, not to one blanket
          # handoff. That blanket handoff used to be the whole content of this
