@@ -333,6 +333,65 @@ class TestWriteSchedule:
         ha.set_grid_charge.assert_called_once_with(False)
 
 
+class TestDirectHuaweiGridChargePermission:
+    """AC permission is independent of TOU charge windows on direct LUNA2000."""
+
+    @pytest.fixture
+    def ha(self) -> MagicMock:
+        ha = MagicMock()
+        ha.service_domain = "huawei_solar"
+        ha.is_sensor_configured.return_value = True
+        ha.get_huawei_working_mode_options.return_value = ["time_of_use_luna2000"]
+        ha.get_huawei_working_mode.return_value = "time_of_use_luna2000"
+        ha.grid_charge_enabled.return_value = False
+        ha.read_huawei_tou_periods.return_value = []
+        return ha
+
+    @pytest.mark.parametrize("intents", [{}, {18: "LOAD_SUPPORT"}, {2: "GRID_CHARGING"}])
+    def test_ac_permission_enabled_with_or_without_charge_windows(
+        self, controller: HuaweiController, ha: MagicMock, intents: dict[int, str]
+    ) -> None:
+        controller.apply_intents(make_schedule_mock(make_intents(intents)))
+        controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(True)
+
+    def test_enabled_permission_is_not_rewritten(
+        self, controller: HuaweiController, ha: MagicMock
+    ) -> None:
+        ha.grid_charge_enabled.return_value = True
+        controller.apply_intents(make_schedule_mock(make_intents({18: "LOAD_SUPPORT"})))
+        controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_not_called()
+
+    def test_failed_schedule_disables_ac_until_successful_retry(
+        self, controller: HuaweiController, ha: MagicMock
+    ) -> None:
+        ha.grid_charge_enabled.return_value = True
+        ha.read_huawei_tou_periods.return_value = ["02:00-02:59/1234567/+"]
+        ha.write_huawei_tou_periods.side_effect = RuntimeError("write rejected")
+        controller.apply_intents(make_schedule_mock(make_intents({})))
+
+        with pytest.raises(RuntimeError, match="write_huawei_tou_periods"):
+            controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(False)
+
+        ha.reset_mock()
+        ha.grid_charge_enabled.return_value = False
+        ha.write_huawei_tou_periods.side_effect = None
+        controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(True)
+        calls = [call[0] for call in ha.mock_calls]
+        assert calls.index("write_huawei_tou_periods") < calls.index("set_grid_charge")
+
+    def test_external_manager_keeps_existing_permission_policy(
+        self, controller: HuaweiController, ha: MagicMock
+    ) -> None:
+        ha.service_domain = "huawei_emma_management"
+        controller.apply_intents(make_schedule_mock(make_intents({18: "LOAD_SUPPORT"})))
+        controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(False)
+
+
 class TestWorkingModeGateIsConditional:
     """Installs behind an energy manager (e.g. Huawei EMMA, PR #412) expose no
     LUNA2000 working-mode select. The gate must be skipped when the entity
