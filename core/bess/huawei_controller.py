@@ -499,13 +499,21 @@ class HuaweiController(InverterController):
                     logger.error("FAILED: set_huawei_working_mode: %s", e)
                     failures.append(f"set_huawei_working_mode: {e}")
 
-        has_charge_period = any(p["flag"] == "+" for p in self._periods)
-        try:
-            controller.set_grid_charge(has_charge_period)
-            writes += 1
-        except Exception as e:
-            logger.error("FAILED: set_grid_charge: %s", e)
-            failures.append(f"set_grid_charge: {e}")
+        # Direct LUNA2000 TOU control should keep AC charging permitted even
+        # between charge windows. Disabling it may leave a hibernating battery
+        # unable to resume scheduled charging. Keep the existing behaviour for
+        # installations controlled by an external energy manager.
+        keep_ac_enabled = (
+            has_working_mode and controller.service_domain == DEFAULT_SERVICE_DOMAIN
+        )
+        if not keep_ac_enabled:
+            has_charge_period = any(p["flag"] == "+" for p in self._periods)
+            try:
+                controller.set_grid_charge(has_charge_period)
+                writes += 1
+            except Exception as e:
+                logger.error("FAILED: set_grid_charge: %s", e)
+                failures.append(f"set_grid_charge: {e}")
 
         if hardware_periods is not None and hardware_periods == self._periods:
             logger.info(
@@ -522,6 +530,21 @@ class HuaweiController(InverterController):
             except Exception as e:
                 logger.error("FAILED: write_huawei_tou_periods: %s", e)
                 failures.append(f"write_huawei_tou_periods: {e}")
+
+        if keep_ac_enabled:
+            try:
+                # Arm AC charging only after the intended TOU schedule and
+                # mode are applied. If either failed, block stale charge
+                # windows until the existing whole-sync retry succeeds.
+                if failures:
+                    controller.set_grid_charge(False)
+                    writes += 1
+                elif not controller.grid_charge_enabled():
+                    controller.set_grid_charge(True)
+                    writes += 1
+            except Exception as e:
+                logger.error("FAILED: set_grid_charge: %s", e)
+                failures.append(f"set_grid_charge: {e}")
 
         if failures:
             # apply_intents has already moved this controller's model to the
