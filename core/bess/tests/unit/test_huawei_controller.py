@@ -1,11 +1,14 @@
 """Behavioral tests for the Huawei LUNA2000 inverter controller."""
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
+from requests.exceptions import ReadTimeout
 
-from core.bess.exceptions import SystemConfigurationError
+from core.bess.battery_system_manager import BatterySystemManager
+from core.bess.exceptions import HAWritesPausedError, SystemConfigurationError
 from core.bess.huawei_controller import HuaweiController
+from core.bess.price_manager import MockSource
 from core.bess.settings import BatterySettings
 
 
@@ -333,6 +336,260 @@ class TestWriteSchedule:
         ha.set_grid_charge.assert_called_once_with(False)
 
 
+class TestDirectHuaweiGridChargePermission:
+    """AC permission is independent of TOU charge windows on direct LUNA2000."""
+
+    @pytest.fixture
+    def ha(self) -> MagicMock:
+        ha = MagicMock()
+        ha.service_domain = "huawei_solar"
+        ha.test_mode = False
+        ha.is_sensor_configured.return_value = True
+        ha.get_huawei_working_mode_options.return_value = ["time_of_use_luna2000"]
+        ha.get_huawei_working_mode.return_value = "time_of_use_luna2000"
+        ha.grid_charge_enabled.return_value = False
+        ha.read_huawei_tou_periods.return_value = []
+        return ha
+
+    @pytest.mark.parametrize(
+        "intents", [{}, {18: "LOAD_SUPPORT"}, {2: "GRID_CHARGING"}]
+    )
+    def test_ac_permission_enabled_with_or_without_charge_windows(
+        self, controller: HuaweiController, ha: MagicMock, intents: dict[int, str]
+    ) -> None:
+        controller.apply_intents(make_schedule_mock(make_intents(intents)))
+        controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(True)
+
+    @pytest.mark.parametrize(
+        "intents, periods",
+        [
+            ({}, ["00:00-00:14//+"]),
+            ({18: "LOAD_SUPPORT"}, ["18:00-18:59/1234567/-"]),
+            ({2: "GRID_CHARGING"}, ["02:00-02:59/1234567/+"]),
+        ],
+    )
+    def test_matching_schedule_does_not_rewrite_enabled_permission(
+        self,
+        controller: HuaweiController,
+        ha: MagicMock,
+        intents: dict[int, str],
+        periods: list[str],
+    ) -> None:
+        ha.grid_charge_enabled.return_value = True
+        ha.read_huawei_tou_periods.return_value = periods
+        controller.apply_intents(make_schedule_mock(make_intents(intents)))
+        assert controller.sync_to_hardware(ha, 0) == (0, 0)
+        ha.set_grid_charge.assert_not_called()
+        ha.write_huawei_tou_periods.assert_not_called()
+
+    @pytest.mark.parametrize("intents", [{}, {4: "GRID_CHARGING"}])
+    def test_stale_charge_window_is_blocked_before_mode_and_tou_timeout(
+        self, controller: HuaweiController, ha: MagicMock, intents: dict[int, str]
+    ) -> None:
+        ha.grid_charge_enabled.return_value = True
+        ha.get_sensor_data.return_value = {
+            "status": "success",
+            "data": {"grid_charge": "on"},
+        }
+        ha.get_huawei_working_mode.return_value = "maximise_self_consumption"
+        ha.read_huawei_tou_periods.return_value = ["02:00-02:59/1234567/+"]
+        ha.write_huawei_tou_periods.side_effect = ReadTimeout("TOU write timed out")
+        controller.apply_intents(make_schedule_mock(make_intents(intents)))
+
+        with pytest.raises(RuntimeError, match="write_huawei_tou_periods"):
+            controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(False)
+        calls = [entry[0] for entry in ha.mock_calls]
+        assert calls.index("set_grid_charge") < calls.index("set_huawei_working_mode")
+        assert calls.index("set_huawei_working_mode") < calls.index(
+            "write_huawei_tou_periods"
+        )
+
+        ha.reset_mock()
+        ha.get_sensor_data.return_value = {
+            "status": "success",
+            "data": {"grid_charge": "off"},
+        }
+        ha.get_huawei_working_mode.return_value = "time_of_use_luna2000"
+        ha.write_huawei_tou_periods.side_effect = None
+        controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(True)
+        calls = [entry[0] for entry in ha.mock_calls]
+        assert calls.index("write_huawei_tou_periods") < calls.index("set_grid_charge")
+
+    def test_extending_schedule_leaves_ac_on_when_charge_window_is_retained(
+        self, controller: HuaweiController, ha: MagicMock
+    ) -> None:
+        ha.grid_charge_enabled.return_value = True
+        ha.read_huawei_tou_periods.return_value = ["02:00-02:59/1234567/+"]
+        controller.apply_intents(
+            make_schedule_mock(make_intents({2: "GRID_CHARGING", 18: "LOAD_SUPPORT"}))
+        )
+        controller.sync_to_hardware(ha, 0)
+        ha.write_huawei_tou_periods.assert_called_once()
+        ha.set_grid_charge.assert_not_called()
+
+    def test_tou_failure_without_stale_charge_window_leaves_ac_alone(
+        self, controller: HuaweiController, ha: MagicMock
+    ) -> None:
+        ha.grid_charge_enabled.return_value = True
+        ha.write_huawei_tou_periods.side_effect = ReadTimeout("TOU write timed out")
+        controller.apply_intents(make_schedule_mock(make_intents({18: "LOAD_SUPPORT"})))
+
+        with pytest.raises(RuntimeError, match="write_huawei_tou_periods"):
+            controller.sync_to_hardware(ha, 0)
+
+        ha.set_grid_charge.assert_not_called()
+
+    @pytest.mark.parametrize("error", [ReadTimeout, HAWritesPausedError])
+    def test_unconfirmed_shutdown_aborts_before_mode_and_tou_changes(
+        self, controller: HuaweiController, ha: MagicMock, error: type[Exception]
+    ) -> None:
+        ha.get_sensor_data.return_value = {"status": "error"}
+        ha.get_huawei_working_mode.return_value = "maximise_self_consumption"
+        ha.read_huawei_tou_periods.return_value = ["02:00-02:59/1234567/+"]
+        ha.set_grid_charge.side_effect = error("shutdown unconfirmed")
+
+        with pytest.raises(RuntimeError, match="could not disable AC"):
+            controller.sync_to_hardware(ha, 0)
+
+        ha.set_grid_charge.assert_called_once_with(False)
+        ha.set_huawei_working_mode.assert_not_called()
+        ha.write_huawei_tou_periods.assert_not_called()
+
+    def test_missing_tou_sensor_keeps_existing_permission_policy(
+        self, controller: HuaweiController, ha: MagicMock
+    ) -> None:
+        ha.is_sensor_configured.side_effect = lambda key: key != "huawei_tou_periods"
+        controller.sync_to_hardware(ha, 0)
+
+        ha.set_grid_charge.assert_called_once_with(False)
+        ha.read_huawei_tou_periods.assert_not_called()
+
+    def test_external_manager_keeps_existing_permission_policy(
+        self, controller: HuaweiController, ha: MagicMock
+    ) -> None:
+        ha.service_domain = "huawei_emma_management"
+        controller.apply_intents(make_schedule_mock(make_intents({18: "LOAD_SUPPORT"})))
+        controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(False)
+
+    @pytest.fixture
+    def system(
+        self, ha: MagicMock, controller: HuaweiController
+    ) -> BatterySystemManager:
+        system = BatterySystemManager(
+            controller=ha,
+            price_source=MockSource([1.0] * 96),
+            addon_options={"inverter": {"platform": "huawei_solar_luna2000"}},
+        )
+        system._inverter_controller = controller
+        ha.set_test_mode.side_effect = lambda enabled: setattr(ha, "test_mode", enabled)
+        ha.reset_mock()
+        return system
+
+    @pytest.mark.parametrize("state", ["on", "off"])
+    def test_enter_demo_restores_only_if_disabled_and_only_before_write_block(
+        self,
+        system: BatterySystemManager,
+        controller: HuaweiController,
+        ha: MagicMock,
+        state: str,
+    ) -> None:
+        ha.get_sensor_data.return_value = {
+            "status": "success",
+            "data": {"grid_charge": state},
+        }
+
+        system.set_demo_mode(True)
+        system.set_demo_mode(True)
+        assert controller.sync_to_hardware(ha, 0) == (0, 0)
+
+        writes = [
+            entry
+            for entry in ha.mock_calls
+            if entry[0] in ("set_grid_charge", "set_test_mode")
+        ]
+        expected = [call.set_test_mode(True), call.set_test_mode(True)]
+        if state == "off":
+            expected.insert(0, call.set_grid_charge(True))
+        assert writes == expected
+        ha.get_sensor_data.assert_called_once_with(["grid_charge"])
+        ha.write_huawei_tou_periods.assert_not_called()
+
+    def test_enter_demo_clears_stale_charge_after_failed_sync_before_restoring_ac(
+        self, system: BatterySystemManager, controller: HuaweiController, ha: MagicMock
+    ) -> None:
+        old_periods = ["02:00-02:59/1234567/+", "18:00-18:59/1234567/-"]
+        ha.read_huawei_tou_periods.return_value = old_periods
+        ha.get_sensor_data.return_value = {
+            "status": "success",
+            "data": {"grid_charge": "on"},
+        }
+        ha.write_huawei_tou_periods.side_effect = ReadTimeout("TOU write timed out")
+        controller.apply_intents(make_schedule_mock(make_intents({4: "GRID_CHARGING"})))
+        with pytest.raises(RuntimeError, match="write_huawei_tou_periods"):
+            controller.sync_to_hardware(ha, 0)
+        ha.set_grid_charge.assert_called_once_with(False)
+
+        ha.reset_mock()
+        ha.get_sensor_data.return_value = {
+            "status": "success",
+            "data": {"grid_charge": "off"},
+        }
+        ha.write_huawei_tou_periods.side_effect = None
+        ha.read_huawei_tou_periods.side_effect = [old_periods, [old_periods[1]]]
+        system.set_demo_mode(True)
+
+        actions = [
+            entry
+            for entry in ha.mock_calls
+            if entry[0]
+            in (
+                "read_huawei_tou_periods",
+                "write_huawei_tou_periods",
+                "set_grid_charge",
+                "set_test_mode",
+            )
+        ]
+        assert actions == [
+            call.read_huawei_tou_periods(),
+            call.write_huawei_tou_periods(old_periods[1]),
+            call.read_huawei_tou_periods(),
+            call.set_grid_charge(True),
+            call.set_test_mode(True),
+        ]
+
+    @pytest.mark.parametrize("failed_step", ["state", "readback", "pause", "enable"])
+    def test_demo_blocks_writes_but_reports_failed_restoration(
+        self, system: BatterySystemManager, ha: MagicMock, failed_step: str
+    ) -> None:
+        ha.get_sensor_data.return_value = {
+            "status": "success",
+            "data": {"grid_charge": "off"},
+        }
+        if failed_step == "state":
+            ha.get_sensor_data.return_value = {"status": "error"}
+        elif failed_step in ("readback", "pause"):
+            ha.read_huawei_tou_periods.return_value = ["02:00-02:59/1234567/+"]
+            if failed_step == "pause":
+                ha.write_huawei_tou_periods.side_effect = HAWritesPausedError(
+                    "writes paused"
+                )
+        else:
+            ha.set_grid_charge.side_effect = ReadTimeout("AC enable timed out")
+
+        with pytest.raises(RuntimeError, match="Huawei AC charging restoration failed"):
+            system.set_demo_mode(True)
+
+        if failed_step == "enable":
+            ha.set_grid_charge.assert_called_once_with(True)
+        else:
+            ha.set_grid_charge.assert_not_called()
+        ha.set_test_mode.assert_called_once_with(True)
+
+
 class TestWorkingModeGateIsConditional:
     """Installs behind an energy manager (e.g. Huawei EMMA, PR #412) expose no
     LUNA2000 working-mode select. The gate must be skipped when the entity
@@ -460,10 +717,14 @@ class FakeHuaweiInverter:
     restart leaves the hardware alone.
     """
 
+    service_domain = "huawei_solar"
+    test_mode = False
+
     def __init__(self, periods_text: str = "", tou_sensor_mapped: bool = True) -> None:
         self.periods_text = periods_text
         self.tou_sensor_mapped = tou_sensor_mapped
         self.write_count = 0
+        self.grid_charge = False
 
     def is_sensor_configured(self, sensor_key: str) -> bool:
         if sensor_key == "huawei_tou_periods":
@@ -493,7 +754,17 @@ class FakeHuaweiInverter:
         pass
 
     def set_grid_charge(self, enabled: bool) -> None:
-        pass
+        self.grid_charge = enabled
+
+    def grid_charge_enabled(self) -> bool:
+        return self.grid_charge
+
+    def get_sensor_data(self, sensors_list: list[str]) -> dict:
+        assert sensors_list == ["grid_charge"]
+        return {
+            "status": "success",
+            "data": {"grid_charge": "on" if self.grid_charge else "off"},
+        }
 
 
 def restart_against(
@@ -551,7 +822,6 @@ class FlakyHuaweiInverter(FakeHuaweiInverter):
     def __init__(self, periods_text: str = "", failing: dict | None = None) -> None:
         super().__init__(periods_text)
         self.failing = dict(failing or {})
-        self.grid_charge: bool | None = None
 
     def _maybe_fail(self, operation: str) -> None:
         if self.failing.get(operation, 0) > 0:
@@ -564,7 +834,7 @@ class FlakyHuaweiInverter(FakeHuaweiInverter):
 
     def set_grid_charge(self, enabled: bool) -> None:
         self._maybe_fail("set_grid_charge")
-        self.grid_charge = enabled
+        super().set_grid_charge(enabled)
 
 
 class TestFailedWritesAreRetried:
