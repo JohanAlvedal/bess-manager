@@ -873,6 +873,9 @@ class BatterySystemManager:
         startup sequence: read current inverter state first (required by some
         controllers before they can write SOC limits), then run hardware init.
         """
+        if enabled and isinstance(self._inverter_controller, HuaweiController):
+            self._inverter_controller.enter_demo_mode(self.controller)
+            return
         self._controller.set_test_mode(enabled)
         if not enabled and self._inverter_controller is not None:
             try:

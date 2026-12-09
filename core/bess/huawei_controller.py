@@ -28,6 +28,7 @@ every period and stopped when the export ends.
 import logging
 import re
 from datetime import datetime
+from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from . import time_utils
@@ -153,6 +154,7 @@ class HuaweiController(InverterController):
         """Initialize the Huawei controller."""
         super().__init__(battery_settings)
         self._periods: list[dict] = []
+        self._tou_lock = Lock()
 
     def apply_period(
         self,
@@ -372,13 +374,14 @@ class HuaweiController(InverterController):
 
     # ── Hardware interface ────────────────────────────────────────────────
 
-    def _periods_to_text(self) -> str:
+    @staticmethod
+    def _periods_to_text(periods: list[dict]) -> str:
         """Join periods into huawei_solar.set_tou_periods text format."""
-        if not self._periods:
+        if not periods:
             return INERT_PERIOD_TEXT
         lines = [
             f"{p['start_time']}-{p['end_time']}/{p['days']}/{p['flag']}"
-            for p in self._periods
+            for p in periods
         ]
         return "\n".join(lines)
 
@@ -418,10 +421,68 @@ class HuaweiController(InverterController):
         # period BESS writes to clear it holds no schedule.
         return [p for p in periods if p["days"] != NO_DAYS]
 
+    @staticmethod
+    def _read_ac_permission(controller: "HomeAssistantAPIController") -> bool | None:
+        data = controller.get_sensor_data(["grid_charge"])
+        state = data.get("data", {}).get("grid_charge")
+        if state in ("on", "Enabled"):
+            return True
+        if state in ("off", "Disabled"):
+            return False
+        return None
+
+    def enter_demo_mode(self, controller: "HomeAssistantAPIController") -> None:
+        """Restore AC permission safely before blocking live writes."""
+        with self._tou_lock:
+            try:
+                if (
+                    controller.test_mode
+                    or controller.service_domain != DEFAULT_SERVICE_DOMAIN
+                    or not controller.is_sensor_configured("huawei_working_mode")
+                ):
+                    return
+
+                ac_enabled = self._read_ac_permission(controller)
+                if ac_enabled is True:
+                    return
+                if ac_enabled is None:
+                    raise RuntimeError("Huawei AC charging state is unavailable")
+
+                periods = self._read_periods_from_hardware(controller)
+                discharge_periods = [p for p in periods if p["flag"] == "-"]
+                if discharge_periods != periods:
+                    controller.write_huawei_tou_periods(
+                        self._periods_to_text(discharge_periods)
+                    )
+                    readback = self._read_periods_from_hardware(controller)
+                    if any(p["flag"] == "+" for p in readback):
+                        raise RuntimeError(
+                            "Huawei TOU readback still has charging windows"
+                        )
+                controller.set_grid_charge(True)
+            except Exception as e:
+                raise RuntimeError(
+                    f"Demo Mode enabled. Huawei AC charging restoration failed: {e}"
+                ) from e
+            finally:
+                controller.set_test_mode(True)
+
     def sync_to_hardware(
         self,
         controller,
         effective_period: int,
+    ) -> tuple[int, int]:
+        with self._tou_lock:
+            if (
+                controller.service_domain == DEFAULT_SERVICE_DOMAIN
+                and controller.test_mode is True
+            ):
+                return 0, 0
+            return self._sync_tou(controller)
+
+    def _sync_tou(
+        self,
+        controller: "HomeAssistantAPIController",
     ) -> tuple[int, int]:
         """Write Huawei TOU periods to hardware, unless it already holds them.
 
@@ -455,10 +516,12 @@ class HuaweiController(InverterController):
                 non-empty working-mode option list with no supported Time Of
                 Use option (stock ``time_of_use_luna2000`` or EMMA's
                 ``Time Of Use``) — i.e. it's an LG RESU battery, not supported.
-            RuntimeError: If any write failed, after every write was attempted.
+            RuntimeError: If a hardware write failed. A failed AC shutdown
+                aborts before changing the mode or schedule.
         """
         writes = 0
         failures: list[str] = []
+        desired_periods = self._periods
 
         # Read before writing anything. The read raises rather than reporting
         # an empty list, so ordering decides what a failed read leaves behind:
@@ -473,6 +536,14 @@ class HuaweiController(InverterController):
         )
 
         has_working_mode = controller.is_sensor_configured("huawei_working_mode")
+        # Keep AC permission independent of charge windows only on direct
+        # LUNA2000 installs where we can inspect the existing schedule.
+        keep_ac_enabled = (
+            has_working_mode
+            and hardware_periods is not None
+            and controller.service_domain == DEFAULT_SERVICE_DOMAIN
+        )
+        restore_ac = False
 
         if not has_working_mode:
             logger.info(
@@ -486,6 +557,25 @@ class HuaweiController(InverterController):
             target_mode = _resolve_tou_working_mode(available_modes)
 
             current_mode = controller.get_huawei_working_mode()
+            if keep_ac_enabled and any(
+                period["flag"] == "+" and period not in desired_periods
+                for period in hardware_periods or []
+            ):
+                # An unanswered mode or TOU write pauses further HA writes.
+                # Block stale charge windows before that can happen. The
+                # boolean grid_charge_enabled() also returns False for
+                # unavailable sensors, so check the raw state before
+                # deciding that we can skip the shutdown.
+                try:
+                    if self._read_ac_permission(controller) is not False:
+                        controller.set_grid_charge(False)
+                        writes += 1
+                except Exception as e:
+                    raise RuntimeError(
+                        f"set_grid_charge: could not disable AC before Huawei TOU sync: {e}"
+                    ) from e
+                restore_ac = True
+
             if current_mode != target_mode:
                 logger.info(
                     "HUAWEI HARDWARE: working mode is %r, setting to %r",
@@ -499,15 +589,8 @@ class HuaweiController(InverterController):
                     logger.error("FAILED: set_huawei_working_mode: %s", e)
                     failures.append(f"set_huawei_working_mode: {e}")
 
-        # Direct LUNA2000 TOU control should keep AC charging permitted even
-        # between charge windows. Disabling it may leave a hibernating battery
-        # unable to resume scheduled charging. Keep the existing behaviour for
-        # installations controlled by an external energy manager.
-        keep_ac_enabled = (
-            has_working_mode and controller.service_domain == DEFAULT_SERVICE_DOMAIN
-        )
         if not keep_ac_enabled:
-            has_charge_period = any(p["flag"] == "+" for p in self._periods)
+            has_charge_period = any(p["flag"] == "+" for p in desired_periods)
             try:
                 controller.set_grid_charge(has_charge_period)
                 writes += 1
@@ -515,15 +598,17 @@ class HuaweiController(InverterController):
                 logger.error("FAILED: set_grid_charge: %s", e)
                 failures.append(f"set_grid_charge: {e}")
 
-        if hardware_periods is not None and hardware_periods == self._periods:
+        if hardware_periods is not None and hardware_periods == desired_periods:
             logger.info(
                 "HUAWEI HARDWARE: battery already holds these %d TOU period(s) "
                 "— no write",
-                len(self._periods),
+                len(desired_periods),
             )
         else:
-            periods_text = self._periods_to_text()
-            logger.info("HUAWEI HARDWARE: Writing %d TOU period(s)", len(self._periods))
+            periods_text = self._periods_to_text(desired_periods)
+            logger.info(
+                "HUAWEI HARDWARE: Writing %d TOU period(s)", len(desired_periods)
+            )
             try:
                 controller.write_huawei_tou_periods(periods_text)
                 writes += 1
@@ -531,15 +616,11 @@ class HuaweiController(InverterController):
                 logger.error("FAILED: write_huawei_tou_periods: %s", e)
                 failures.append(f"write_huawei_tou_periods: {e}")
 
-        if keep_ac_enabled:
+        if keep_ac_enabled and not failures:
             try:
-                # Arm AC charging only after the intended TOU schedule and
-                # mode are applied. If either failed, block stale charge
-                # windows until the existing whole-sync retry succeeds.
-                if failures:
-                    controller.set_grid_charge(False)
-                    writes += 1
-                elif not controller.grid_charge_enabled():
+                # Avoid relying on HA's switch state immediately after
+                # disabling it. The entity may still report its old state.
+                if restore_ac or not controller.grid_charge_enabled():
                     controller.set_grid_charge(True)
                     writes += 1
             except Exception as e:
