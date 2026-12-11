@@ -1,13 +1,18 @@
 """Behavioral tests for the Huawei LUNA2000 inverter controller."""
 
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, call
 
 import pytest
 from requests.exceptions import ReadTimeout
 
+from core.bess import time_utils
 from core.bess.battery_system_manager import BatterySystemManager
 from core.bess.exceptions import HAWritesPausedError, SystemConfigurationError
 from core.bess.huawei_controller import HuaweiController
+from core.bess.models import DecisionData, EnergyData, PeriodData
 from core.bess.price_manager import MockSource
 from core.bess.settings import BatterySettings
 
@@ -25,6 +30,421 @@ def make_schedule_mock(intents: list[str]) -> MagicMock:
     schedule.original_dp_results = {"strategic_intent": intents}
     schedule.actions = [0.0] * len(intents)
     return schedule
+
+
+def test_direct_huawei_confirms_planned_watts_before_arming_tou(
+    battery_settings: BatterySettings, tmp_path: Path
+) -> None:
+    now = datetime(2026, 9, 16, 2, 0, tzinfo=time_utils.TIMEZONE)
+    target = PeriodData(
+        period=8,
+        energy=MagicMock(spec=EnergyData),
+        timestamp=now,
+        decision=DecisionData(strategic_intent="LOAD_SUPPORT", battery_action=-0.10),
+    )
+    controller = HuaweiController(
+        battery_settings,
+        load_support_plan=lambda: (now, (target, None), False),
+        discharge_state_path=tmp_path / "cap.json",
+    )
+    actions = make_intents({2: "LOAD_SUPPORT"})
+    controller.apply_intents(make_schedule_mock(actions), 8)
+
+    ha = MagicMock()
+    ha.service_domain = "huawei_solar"
+    ha.test_mode = False
+    ha.is_sensor_configured.return_value = True
+    ha.get_huawei_forcible_mode.return_value = "Stop"
+    ha.get_huawei_working_mode_options.return_value = ["time_of_use_luna2000"]
+    ha.get_huawei_working_mode.return_value = "time_of_use_luna2000"
+    ha.grid_charge_enabled.return_value = True
+    ha.read_huawei_tou_periods.return_value = []
+    ha.read_huawei_discharge_limit.side_effect = [
+        ("number.test_discharge_cap", 4700, 0, 5000, 1),
+        ("number.test_discharge_cap", 400, 0, 5000, 1),
+    ]
+
+    controller.sync_to_hardware(ha, 8)
+
+    operations = [
+        entry
+        for entry in ha.mock_calls
+        if entry[0]
+        in (
+            "read_huawei_discharge_limit",
+            "set_huawei_discharge_limit",
+            "write_huawei_tou_periods",
+        )
+    ]
+    assert operations == [
+        call.read_huawei_discharge_limit(),
+        call.set_huawei_discharge_limit("number.test_discharge_cap", 400),
+        call.read_huawei_discharge_limit(),
+        call.write_huawei_tou_periods("02:00-02:14/3/-"),
+    ]
+
+
+HuaweiLoadSupportFixture = tuple[
+    HuaweiController, MagicMock, MagicMock, dict[str, Any], Path
+]
+
+
+@pytest.fixture
+def huawei_load_support_fixture(
+    battery_settings: BatterySettings, tmp_path: Path
+) -> HuaweiLoadSupportFixture:
+    """Model the two persistent Huawei registers and a mutable quarter plan."""
+    plan = MagicMock()
+    ha = MagicMock()
+    ha.service_domain = "huawei_solar"
+    ha.test_mode = False
+    ha.is_sensor_configured.return_value = True
+    ha.get_huawei_forcible_mode.return_value = "Stop"
+    ha.get_huawei_working_mode_options.return_value = ["time_of_use_luna2000"]
+    ha.get_huawei_working_mode.return_value = "time_of_use_luna2000"
+    ha.grid_charge_enabled.return_value = True
+    ha.get_charge_stop_soc.return_value = 95
+    ha.get_discharge_stop_soc.return_value = 15
+    hardware = {"watts": 4700, "periods": []}
+    entity_id = "number.test_discharge_cap"
+
+    def set_watts(entity: str, watts: int) -> None:
+        assert entity == entity_id
+        hardware["watts"] = watts
+
+    def set_periods(periods_text: str) -> None:
+        hardware["periods"] = periods_text.splitlines()
+
+    ha.set_huawei_discharge_limit.side_effect = set_watts
+    ha.read_huawei_discharge_limit.side_effect = lambda: (
+        entity_id,
+        hardware["watts"],
+        0,
+        5000,
+        1,
+    )
+    ha.write_huawei_tou_periods.side_effect = set_periods
+    ha.read_huawei_tou_periods.side_effect = lambda: hardware["periods"]
+    state_path = tmp_path / "cap.json"
+    controller = HuaweiController(
+        battery_settings, load_support_plan=plan, discharge_state_path=state_path
+    )
+    return controller, ha, plan, hardware, state_path
+
+
+def huawei_quarter_plan(
+    minute: int, *entries: tuple[str, float] | None
+) -> tuple[datetime, tuple[PeriodData | None, ...], bool]:
+    now = datetime(2026, 9, 16, 2, 0, tzinfo=time_utils.TIMEZONE) + timedelta(
+        minutes=minute
+    )
+    periods = tuple(
+        (
+            PeriodData(
+                period=8 + minute // 15 + i,
+                energy=MagicMock(spec=EnergyData),
+                timestamp=now + timedelta(minutes=15 * i),
+                decision=DecisionData(
+                    strategic_intent=entry[0], battery_action=entry[1]
+                ),
+            )
+            if entry is not None
+            else None
+        )
+        for i, entry in enumerate(entries)
+    )
+    return now, periods, False
+
+
+def test_huawei_prepares_next_quarter_without_changing_previous_charge(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+) -> None:
+    controller, ha, plan, hardware, _ = huawei_load_support_fixture
+    hardware["periods"] = ["01:00-01:59/1234567/+"]
+    plan.return_value = huawei_quarter_plan(
+        -15, ("GRID_CHARGING", 0.1), ("LOAD_SUPPORT", -0.10), None
+    )
+
+    assert controller.apply_period(ha, True, 0, strategic_intent="GRID_CHARGING") == (
+        True,
+        "",
+    )
+
+    assert hardware["periods"] == ["01:00-01:59/1234567/+", "02:00-02:14/3/-"]
+    assert hardware["watts"] == 400
+    ha.set_grid_charge.assert_not_called()
+    ha.huawei_forcible_discharge.assert_not_called()
+
+
+def test_huawei_equal_then_replanned_watts_keep_the_same_tou_window(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+) -> None:
+    controller, ha, plan, hardware, state_path = huawei_load_support_fixture
+    plan.return_value = huawei_quarter_plan(
+        0,
+        ("LOAD_SUPPORT", -0.10),
+        ("LOAD_SUPPORT", -0.10),
+        ("LOAD_SUPPORT", -0.15),
+        None,
+    )
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    assert hardware["periods"] == ["02:00-02:44/3/-"]
+    assert hardware["watts"] == 400
+
+    plan.return_value = huawei_quarter_plan(
+        15,
+        ("LOAD_SUPPORT", -0.10),
+        ("LOAD_SUPPORT", -0.15),
+        None,
+    )
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    ha.set_huawei_discharge_limit.assert_called_once_with(
+        "number.test_discharge_cap", 400
+    )
+
+    # A retry retained the earlier percentage while the latest plan changed.
+    plan.return_value = huawei_quarter_plan(30, ("LOAD_SUPPORT", -0.15), None)
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    assert hardware["watts"] == 600
+    ha.write_huawei_tou_periods.assert_called_once_with("02:00-02:44/3/-")
+
+    plan.return_value = huawei_quarter_plan(45, ("IDLE", 0), None)
+    assert controller.apply_period(ha, False, 0, strategic_intent="IDLE") == (True, "")
+    assert hardware["watts"] == 4700
+    assert hardware["periods"] == ["00:00-00:14//+"]
+    assert not state_path.exists()
+    assert controller.apply_period(ha, False, 0, strategic_intent="IDLE") == (True, "")
+    assert ha.set_huawei_discharge_limit.call_args_list == [
+        call("number.test_discharge_cap", 400),
+        call("number.test_discharge_cap", 600),
+        call("number.test_discharge_cap", 4700),
+    ]
+
+
+def test_huawei_leaves_export_and_its_previous_window_alone(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+) -> None:
+    controller, ha, plan, hardware, _ = huawei_load_support_fixture
+    hardware["periods"] = ["01:45-01:59/1234567/-"]
+    plan.return_value = huawei_quarter_plan(
+        -15, ("BATTERY_EXPORT", -0.3), ("LOAD_SUPPORT", -0.10), None
+    )
+
+    assert controller.apply_period(
+        ha, False, 24, strategic_intent="BATTERY_EXPORT"
+    ) == (True, "")
+
+    ha.huawei_forcible_discharge.assert_called_once_with(power_w=1200, duration_min=16)
+    ha.set_huawei_discharge_limit.assert_not_called()
+    ha.write_huawei_tou_periods.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["missing", "write", "readback", "invalid"])
+def test_huawei_does_not_arm_unconfirmed_ceiling(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture, failure: str
+) -> None:
+    controller, ha, plan, hardware, _ = huawei_load_support_fixture
+    plan.return_value = huawei_quarter_plan(
+        0, ("LOAD_SUPPORT", -0.101 if failure == "invalid" else -0.10), None
+    )
+    if failure == "missing":
+        ha.is_sensor_configured.side_effect = (
+            lambda key: key != "battery_discharging_power_rate"
+        )
+    elif failure == "write":
+        ha.set_huawei_discharge_limit.side_effect = ReadTimeout("cap write timed out")
+    elif failure == "readback":
+        ha.set_huawei_discharge_limit.side_effect = None
+    elif failure == "invalid":
+        ha.read_huawei_discharge_limit.side_effect = None
+        ha.read_huawei_discharge_limit.return_value = (
+            "number.test_discharge_cap",
+            4700,
+            0,
+            5000,
+            50,
+        )
+
+    ok, detail = controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT")
+
+    assert not ok and detail
+    assert hardware["periods"] == []
+    ha.write_huawei_tou_periods.assert_not_called()
+    ha.failure_tracker.record_failure_once.assert_called_once()
+
+
+def test_huawei_leaves_failed_restoration_pending_and_recovers_on_restart(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+    battery_settings: BatterySettings,
+) -> None:
+    controller, ha, plan, hardware, state_path = huawei_load_support_fixture
+    plan.return_value = huawei_quarter_plan(0, ("LOAD_SUPPORT", -0.10), None)
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    assert hardware["watts"] == 400
+    original_write = ha.set_huawei_discharge_limit.side_effect
+    ha.set_huawei_discharge_limit.side_effect = ReadTimeout("restore timed out")
+    with pytest.raises(ReadTimeout):
+        controller.leave_control_mode(ha)
+    assert hardware["periods"] == ["00:00-00:14//+"]
+    assert hardware["watts"] == 400
+    assert state_path.exists()
+
+    ha.set_huawei_discharge_limit.side_effect = original_write
+    restarted = HuaweiController(
+        battery_settings, load_support_plan=plan, discharge_state_path=state_path
+    )
+    restarted.initialize_hardware(ha)
+    restarted.initialize_hardware(ha)
+
+    assert hardware["watts"] == 4700
+    assert not state_path.exists()
+    assert ha.set_huawei_discharge_limit.call_args_list == [
+        call("number.test_discharge_cap", 400),
+        call("number.test_discharge_cap", 4700),
+        call("number.test_discharge_cap", 4700),
+    ]
+
+
+def test_huawei_withdraws_window_and_leaves_later_manual_value(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+) -> None:
+    controller, ha, plan, hardware, state_path = huawei_load_support_fixture
+    plan.return_value = huawei_quarter_plan(0, ("LOAD_SUPPORT", -0.10), None)
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    hardware["watts"] = 1700
+    plan.return_value = huawei_quarter_plan(15, ("IDLE", 0), None)
+
+    ok, detail = controller.apply_period(ha, False, 0, strategic_intent="IDLE")
+
+    assert not ok and "changed outside" in detail
+    assert hardware["watts"] == 1700
+    assert hardware["periods"] == ["00:00-00:14//+"]
+    assert state_path.exists()
+    ha.set_huawei_discharge_limit.assert_called_once_with(
+        "number.test_discharge_cap", 400
+    )
+
+
+def test_huawei_will_not_raise_ceiling_if_old_window_still_readable(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+) -> None:
+    controller, ha, plan, hardware, state_path = huawei_load_support_fixture
+    plan.return_value = huawei_quarter_plan(0, ("LOAD_SUPPORT", -0.10), None)
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    ha.write_huawei_tou_periods.side_effect = None
+
+    with pytest.raises(RuntimeError, match="still has a discharge window"):
+        controller.leave_control_mode(ha)
+
+    assert hardware["watts"] == 400
+    assert hardware["periods"] == ["02:00-02:14/3/-"]
+    assert state_path.exists()
+    ha.set_huawei_discharge_limit.assert_called_once_with(
+        "number.test_discharge_cap", 400
+    )
+
+
+def test_huawei_bounds_window_to_allow_restoration_before_export(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+) -> None:
+    controller, ha, plan, hardware, _ = huawei_load_support_fixture
+    plan.return_value = huawei_quarter_plan(
+        0, ("LOAD_SUPPORT", -0.10), ("LOAD_SUPPORT", -0.1), ("BATTERY_EXPORT", -0.3)
+    )
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    assert hardware["periods"] == ["02:00-02:14/3/-"]
+
+    plan.return_value = huawei_quarter_plan(
+        15, ("LOAD_SUPPORT", -0.10), ("BATTERY_EXPORT", -0.3)
+    )
+    ok, detail = controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT")
+    assert not ok and "restore the ceiling before export" in detail
+    assert hardware["watts"] == 4700
+    assert hardware["periods"] == ["00:00-00:14//+"]
+
+    plan.return_value = huawei_quarter_plan(30, ("BATTERY_EXPORT", -0.3), None)
+    assert controller.apply_period(
+        ha, False, 24, strategic_intent="BATTERY_EXPORT"
+    ) == (True, "")
+    ha.huawei_forcible_discharge.assert_called_once_with(power_w=1200, duration_min=16)
+
+
+def test_huawei_demo_recovers_the_cap_and_preserves_charge_permission(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+) -> None:
+    controller, ha, plan, hardware, state_path = huawei_load_support_fixture
+    hardware["periods"] = ["03:00-03:59/1234567/+"]
+    plan.return_value = huawei_quarter_plan(0, ("LOAD_SUPPORT", -0.10), None)
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    ha.get_sensor_data.return_value = {"data": {"grid_charge": "on"}}
+
+    controller.enter_demo_mode(ha)
+
+    assert hardware["watts"] == 4700
+    assert hardware["periods"] == ["03:00-03:59/1234567/+"]
+    assert not state_path.exists()
+    ha.set_grid_charge.assert_not_called()
+    ha.set_test_mode.assert_called_once_with(True)
+
+
+def test_huawei_manager_resolves_the_live_plan_for_period_retries(
+    huawei_load_support_fixture: HuaweiLoadSupportFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, ha, _, hardware, state_path = huawei_load_support_fixture
+    system = BatterySystemManager(
+        controller=ha,
+        price_source=MockSource([1.0] * 96),
+        addon_options={"inverter": {"platform": "huawei_solar_luna2000"}},
+    )
+    controller = system._inverter_controller
+    assert isinstance(controller, HuaweiController)
+    monkeypatch.setattr(controller, "_discharge_state_path", state_path)
+    assert system.platform_capabilities.load_support_delivery == "ceiling"
+    ha.get_discharge_inhibit_active.return_value = False
+    now, periods, _ = huawei_quarter_plan(0, ("LOAD_SUPPORT", -0.10), None)
+    monkeypatch.setattr(time_utils, "now", lambda: now)
+    fresh_plan = MagicMock(
+        side_effect=lambda timestamp: periods[0] if timestamp == now else None
+    )
+    monkeypatch.setattr(system.schedule_store, "get_period_data_at", fresh_plan)
+
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    assert hardware["watts"] == 400
+    _, periods, _ = huawei_quarter_plan(0, ("LOAD_SUPPORT", -0.15), None)
+    assert controller.apply_period(ha, False, 8, strategic_intent="LOAD_SUPPORT") == (
+        True,
+        "",
+    )
+    assert hardware["watts"] == 600
+    ha.write_huawei_tou_periods.assert_called_once_with("02:00-02:14/3/-")
 
 
 @pytest.fixture

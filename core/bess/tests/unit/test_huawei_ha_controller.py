@@ -27,6 +27,7 @@ def controller() -> HomeAssistantAPIController:
                     "select.batteries_excess_pv_energy_use_in_tou"
                 ),
                 "huawei_forcible_status": "sensor.batteries_forcible_charge",
+                "battery_discharging_power_rate": "number.mapped_watt_ceiling",
             }
         ),
         huawei_device_id="dev-123",
@@ -37,6 +38,48 @@ def controller() -> HomeAssistantAPIController:
 
 
 class TestHuaweiServiceCalls:
+    def test_huawei_ceiling_uses_mapped_number_in_watts(
+        self, controller: HomeAssistantAPIController
+    ) -> None:
+        with patch.object(controller, "_api_request") as request:
+            request.return_value = {
+                "state": "4700",
+                "attributes": {
+                    "min": 0,
+                    "max": 5000,
+                    "step": 1,
+                    "unit_of_measurement": "W",
+                },
+            }
+            entity, watts, minimum, maximum, step = (
+                controller.read_huawei_discharge_limit()
+            )
+            assert (watts, minimum, maximum, step) == (4700, 0, 5000, 1)
+            assert request.call_args.args == (
+                "get",
+                "/api/states/number.mapped_watt_ceiling",
+            )
+            controller.set_huawei_discharge_limit(entity, 400)
+            assert request.call_args.args == ("post", "/api/services/number/set_value")
+            assert request.call_args.kwargs["json"] == {
+                "entity_id": "number.mapped_watt_ceiling",
+                "value": 400,
+            }
+            with pytest.raises(SystemConfigurationError, match="mapping changed"):
+                controller.set_huawei_discharge_limit(
+                    "number.previous_watt_ceiling", 4700
+                )
+            assert request.call_count == 2
+
+    def test_huawei_unavailable_ceiling_is_an_error(
+        self, controller: HomeAssistantAPIController
+    ) -> None:
+        with patch.object(
+            controller, "_api_request", return_value={"state": "unavailable"}
+        ):
+            with pytest.raises(SystemConfigurationError, match="unavailable"):
+                controller.read_huawei_discharge_limit()
+
     def test_set_huawei_working_mode_calls_select_select_option(
         self, controller: HomeAssistantAPIController
     ) -> None:

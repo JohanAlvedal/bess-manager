@@ -23,19 +23,35 @@ otherwise.
 A discharge period only covers the house. BATTERY_EXPORT — selling stored
 energy — is realized as a forcible discharge at the plan's power, re-issued
 every period and stopped when the export ends.
+
+On direct Huawei, BESS arms LOAD_SUPPORT only after confirming the hardware
+watt ceiling. The ceiling is global, so a saved original value is restored
+after withdrawing the window that relied on it.
 """
 
+import json
 import logging
+import os
 import re
-from datetime import datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from math import floor, isclose, isfinite
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from . import time_utils
 from .dp_schedule import DPSchedule
 from .exceptions import SystemConfigurationError
-from .execution_model import LOAD_SUPPORT_UNMODELLED
+from .execution_model import (
+    DISCHARGE_RATE_TARGET,
+    LOAD_SUPPORT_CEILING,
+    LOAD_SUPPORT_UNMODELLED,
+    PlatformCapabilities,
+)
 from .inverter_controller import InverterController
+from .models import PeriodData
 from .settings import BatterySettings
 
 if TYPE_CHECKING:
@@ -111,6 +127,14 @@ def _resolve_tou_working_mode(available_modes: list[str]) -> str:
 # (e.g. an EMMA behind its own TLS bridge, PR #412), which is what makes an
 # absent working-mode select expected rather than a misconfiguration.
 DEFAULT_SERVICE_DOMAIN = "huawei_solar"
+DISCHARGE_STATE_PATH = Path("/data/bess_huawei_discharge_limit.json")
+LOAD_SUPPORT_FAILURE = "huawei_load_support"
+LOAD_SUPPORT_SENSORS = (
+    "battery_discharging_power_rate",
+    "huawei_tou_periods",
+    "huawei_working_mode",
+    "huawei_forcible_status",
+)
 
 # "1234567" sets all seven day-slots via _parse_days_effective's
 # `int(day) % 7` indexing (order-independent, presence-only) — verified
@@ -150,11 +174,53 @@ class HuaweiController(InverterController):
         {"LOAD_SUPPORT", "BATTERY_EXPORT"}
     )
 
-    def __init__(self, battery_settings: BatterySettings) -> None:
+    def __init__(
+        self,
+        battery_settings: BatterySettings,
+        *,
+        load_support_plan: (
+            Callable[[], tuple[datetime, tuple[PeriodData | None, ...], bool]] | None
+        ) = None,
+        discharge_state_path: Path = DISCHARGE_STATE_PATH,
+    ) -> None:
         """Initialize the Huawei controller."""
         super().__init__(battery_settings)
         self._periods: list[dict] = []
         self._tou_lock = Lock()
+        self._load_support_plan = load_support_plan
+        self._discharge_state_path = discharge_state_path
+        self._direct_load_support = False
+
+    def platform_capabilities(
+        self, controller: "HomeAssistantAPIController | None"
+    ) -> PlatformCapabilities:
+        """Describe partial cover while keeping the export command lattice."""
+        self._direct_load_support = controller is not None and self._owns_load_support(
+            controller
+        )
+        if (
+            controller is not None
+            and self._direct_load_support
+            and all(
+                controller.is_sensor_configured(key) for key in LOAD_SUPPORT_SENSORS
+            )
+        ):
+            return PlatformCapabilities(
+                discharge_resolution_kw=self.discharge_resolution_kw(
+                    self.max_discharge_power_kw
+                ),
+                discharge_rate_semantics=DISCHARGE_RATE_TARGET,
+                load_support_delivery=LOAD_SUPPORT_CEILING,
+                control_model=self.CONTROL_MODEL,
+                intent_to_mode=self.INTENT_TO_MODE,
+            )
+        return PlatformCapabilities.from_controller(self, self.battery_settings)
+
+    def _owns_load_support(self, controller: "HomeAssistantAPIController") -> bool:
+        return (
+            self._load_support_plan is not None
+            and controller.service_domain == DEFAULT_SERVICE_DOMAIN
+        )
 
     def apply_period(
         self,
@@ -171,12 +237,24 @@ class HuaweiController(InverterController):
         the forcible export. Overrides the base only because the export needs
         the intent — grid_charge/discharge_rate are identical for LOAD_SUPPORT
         and BATTERY_EXPORT, which a TOU discharge period cannot tell apart."""
-        success, error = self._write_period_to_hardware(
-            controller, grid_charge, discharge_rate, block_passive_charging
-        )
-        if not success:
-            return success, error
-        return self._apply_forcible_export(controller, strategic_intent, discharge_rate)
+        with self._tou_lock:
+            if self._owns_load_support(controller) and controller.test_mode is not True:
+                try:
+                    live_intent, _ = self._reconcile_load_support(controller)
+                except Exception as error:
+                    return False, str(error)
+                # The legacy retry can replay an expired intent, including
+                # stopping a forcible export that the current plan wants.
+                if live_intent is not None and strategic_intent != live_intent:
+                    return True, ""
+            success, detail = self._write_period_to_hardware(
+                controller, grid_charge, discharge_rate, block_passive_charging
+            )
+            if not success:
+                return success, detail
+            return self._apply_forcible_export(
+                controller, strategic_intent, discharge_rate
+            )
 
     def _apply_forcible_export(
         self, controller: Any, strategic_intent: str, discharge_rate: int
@@ -431,6 +509,394 @@ class HuaweiController(InverterController):
             return False
         return None
 
+    def _load_discharge_state(self) -> dict | None:
+        try:
+            state = json.loads(self._discharge_state_path.read_text())
+        except FileNotFoundError:
+            return None
+        if (
+            not isinstance(state, dict)
+            or not {
+                "entity",
+                "original",
+                "confirmed",
+                "pending",
+                "window",
+                "window_confirmed",
+            }.issubset(state)
+            or not isinstance(state.get("entity"), str)
+            or type(state.get("original")) is not int
+            or type(state.get("confirmed")) is not int
+            or not (state.get("pending") is None or type(state["pending"]) is int)
+            or not (state.get("window") is None or isinstance(state["window"], dict))
+            or type(state.get("window_confirmed")) is not bool
+        ):
+            raise RuntimeError("Invalid Huawei discharge ceiling recovery record")
+        return state
+
+    def _save_discharge_state(self, state: dict) -> None:
+        path = self._discharge_state_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                json.dump(state, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def _write_confirmed_limit(
+        self,
+        controller: "HomeAssistantAPIController",
+        state: dict,
+        limit: tuple[str, int, float, float, float],
+        watts: int,
+    ) -> int:
+        entity, current, minimum, maximum, step = limit
+        if entity != state["entity"] or current not in (
+            state["confirmed"],
+            state["pending"],
+        ):
+            raise RuntimeError(
+                "Huawei discharge ceiling changed outside BESS; leaving it alone"
+            )
+        steps = (watts - minimum) / step
+        if not minimum <= watts <= maximum or not isclose(
+            steps, round(steps), rel_tol=0, abs_tol=1e-8
+        ):
+            raise ValueError(f"Huawei cannot set a discharge ceiling of {watts} W")
+        if current != watts:
+            state["confirmed"] = current
+            state["pending"] = watts
+            self._save_discharge_state(state)
+            controller.set_huawei_discharge_limit(entity, watts)
+            observed_entity, observed_watts, *_ = (
+                controller.read_huawei_discharge_limit()
+            )
+            if (observed_entity, observed_watts) != (entity, watts):
+                raise RuntimeError(
+                    f"Huawei discharge ceiling of {watts} W was not confirmed"
+                )
+        if state["confirmed"] != watts or state["pending"] is not None:
+            state["confirmed"] = watts
+            state["pending"] = None
+            self._save_discharge_state(state)
+        return int(current != watts)
+
+    @staticmethod
+    def _tou_windows_overlap(first: dict, second: dict) -> bool:
+        return (
+            bool(set(first["days"]) & set(second["days"]))
+            and first["start_time"] <= second["end_time"]
+            and second["start_time"] <= first["end_time"]
+        )
+
+    def _withdraw_load_support_window(
+        self,
+        controller: "HomeAssistantAPIController",
+        state: dict,
+        hardware: list[dict],
+    ) -> tuple[list[dict], int]:
+        window = state["window"]
+        if window is None:
+            return hardware, 0
+        remaining = [period for period in hardware if period != window]
+        write_required = remaining != hardware or not state["window_confirmed"]
+        if write_required:
+            controller.write_huawei_tou_periods(self._periods_to_text(remaining))
+            hardware = self._read_periods_from_hardware(controller)
+        if any(
+            p["flag"] == "-" and self._tou_windows_overlap(p, window) for p in hardware
+        ):
+            raise RuntimeError(
+                "Huawei TOU readback still has a discharge window where the cap was required"
+            )
+        state["window"] = None
+        state["window_confirmed"] = True
+        self._save_discharge_state(state)
+        return hardware, int(write_required)
+
+    def _restore_discharge_limit(
+        self,
+        controller: "HomeAssistantAPIController",
+        state: dict,
+        hardware: list[dict],
+    ) -> tuple[list[dict], int]:
+        hardware, writes = self._withdraw_load_support_window(
+            controller, state, hardware
+        )
+        limit = controller.read_huawei_discharge_limit()
+        if limit[1] != state["original"] and not self._can_change_discharge_limit(
+            controller
+        ):
+            raise RuntimeError(
+                "Huawei discharge ceiling restoration is waiting for forcible operation to stop"
+            )
+        writes += self._write_confirmed_limit(
+            controller, state, limit, state["original"]
+        )
+        self._discharge_state_path.unlink()
+        return hardware, writes
+
+    @staticmethod
+    def _can_change_discharge_limit(controller: "HomeAssistantAPIController") -> bool:
+        if not controller.is_sensor_configured("huawei_forcible_status"):
+            raise SystemConfigurationError(
+                "Huawei forcible status is required for discharge ceiling changes"
+            )
+        return controller.get_huawei_forcible_mode() == "Stop"
+
+    @staticmethod
+    def _load_support_target(
+        periods: tuple[PeriodData | None, ...], now: datetime
+    ) -> tuple[dict, int, bool] | str | None:
+        if (
+            periods[0] is None
+            or periods[0].decision.strategic_intent == "BATTERY_EXPORT"
+        ):
+            return None
+        upcoming = periods[0].decision.strategic_intent != "LOAD_SUPPORT"
+        start = int(upcoming)
+        first = periods[start]
+        if first is None or first.decision.strategic_intent != "LOAD_SUPPORT":
+            return None
+        if first.timestamp is None:
+            raise ValueError("Huawei LOAD_SUPPORT is missing its period timestamp")
+        begin = first.timestamp.astimezone(time_utils.TIMEZONE)
+        if begin.replace(fold=0).utcoffset() != begin.replace(fold=1).utcoffset():
+            raise ValueError(
+                "Huawei TOU cannot distinguish repeated wall-clock quarters"
+            )
+        last = begin
+        following = None
+        for period in periods[start + 1 :]:
+            if period is None or period.timestamp is None:
+                break
+            if period.decision.strategic_intent != "LOAD_SUPPORT":
+                following = period.decision.strategic_intent
+                break
+            local = period.timestamp.astimezone(time_utils.TIMEZONE)
+            if (
+                local.date() != begin.date()
+                or local.replace(fold=0).utcoffset()
+                != local.replace(fold=1).utcoffset()
+            ):
+                break
+            last = local
+        # A persistent global ceiling cannot be released at the exact
+        # boundary of an immediately following export. Leave a quarter free.
+        if following == "BATTERY_EXPORT":
+            if last == begin:
+                return "Huawei LOAD_SUPPORT deferred to leave time to restore the ceiling before export"
+            last = (
+                last.astimezone(UTC) - timedelta(minutes=time_utils.INTERVAL_MINUTES)
+            ).astimezone(time_utils.TIMEZONE)
+        action = first.decision.battery_action
+        if action is None or not isfinite(action) or action >= 0:
+            raise ValueError(
+                "Huawei LOAD_SUPPORT has no valid planned discharge energy"
+            )
+        watts = floor(round(-action * 60_000 / time_utils.INTERVAL_MINUTES, 9))
+        if watts <= 0 or (begin.date() == now.date() and begin.fold != now.fold):
+            raise ValueError(
+                "Huawei LOAD_SUPPORT cannot express this quarter as a safe TOU window"
+            )
+        return (
+            {
+                "start_time": begin.strftime("%H:%M"),
+                "end_time": f"{last.hour:02d}:{last.minute + time_utils.INTERVAL_MINUTES - 1:02d}",
+                "days": str(begin.isoweekday()),
+                "flag": "-",
+            },
+            watts,
+            upcoming,
+        )
+
+    def _reconcile_load_support(
+        self,
+        controller: "HomeAssistantAPIController",
+        baseline: list[dict] | None = None,
+    ) -> tuple[str | None, int]:
+        """Converge the live Huawei TOU window and its confirmed watt ceiling."""
+        assert self._load_support_plan is not None
+        tracker = controller.failure_tracker
+        state = None
+        writes = 0
+        restoring = False
+        try:
+            state = self._load_discharge_state()
+            now, periods, inhibited = self._load_support_plan()
+            live_intent = (
+                periods[0].decision.strategic_intent if periods[0] is not None else None
+            )
+            target = None if inhibited else self._load_support_target(periods, now)
+            deferred = target if isinstance(target, str) else None
+            if deferred is not None:
+                target = None
+            if state is None and target is None and deferred is None:
+                if baseline is not None:
+                    writes, _ = self._sync_tou(controller, baseline)
+                if live_intent is not None and tracker is not None:
+                    tracker.dismiss_by_category(LOAD_SUPPORT_FAILURE)
+                return live_intent, writes
+
+            if not controller.is_sensor_configured("huawei_tou_periods"):
+                if state is None and baseline is not None:
+                    self._sync_tou(controller, baseline)
+                raise SystemConfigurationError(
+                    "Huawei TOU readback is required for partial load support"
+                )
+            hardware = self._read_periods_from_hardware(controller)
+            owned = state["window"] if state is not None else None
+            if (
+                isinstance(target, tuple)
+                and target[2]
+                and not any(
+                    p["flag"] == "+"
+                    and str(now.isoweekday()) in p["days"]
+                    and p["start_time"] <= now.strftime("%H:%M") <= p["end_time"]
+                    for p in hardware
+                )
+            ):
+                target = None
+            quarter_window = None
+            if isinstance(target, tuple):
+                hour, minute = target[0]["start_time"].split(":")
+                quarter_window = {
+                    **target[0],
+                    "end_time": f"{hour}:{int(minute) + time_utils.INTERVAL_MINUTES - 1:02d}",
+                }
+                if state is not None and target[1] == state["original"]:
+                    target = (quarter_window, target[1], target[2])
+            if isinstance(target, tuple) and owned is not None:
+                window = target[0]
+                if (
+                    not target[2]
+                    and state is not None
+                    and target[1] != state["original"]
+                    and owned["days"] == window["days"]
+                    and owned["start_time"] <= window["start_time"] <= owned["end_time"]
+                ):
+                    window["start_time"] = owned["start_time"]
+            if state is not None and (
+                not isinstance(target, tuple)
+                or (owned is not None and owned != target[0])
+            ):
+                restoring = True
+                if isinstance(target, tuple):
+                    hardware, restored = self._withdraw_load_support_window(
+                        controller, state, hardware
+                    )
+                else:
+                    hardware, restored = self._restore_discharge_limit(
+                        controller, state, hardware
+                    )
+                    state = None
+                restoring = False
+                writes += restored
+                owned = None
+
+            if baseline is not None:
+                desired = [*baseline, owned] if owned in hardware else baseline
+                synced, _ = self._sync_tou(
+                    controller, desired, hardware_periods=hardware
+                )
+                writes += synced
+                if hardware != desired:
+                    hardware = self._read_periods_from_hardware(controller)
+            if not isinstance(target, tuple):
+                if deferred is not None:
+                    raise RuntimeError(deferred)
+                if tracker is not None:
+                    tracker.dismiss_by_category(LOAD_SUPPORT_FAILURE)
+                return live_intent, writes
+
+            window, watts, _ = target
+            if not all(
+                controller.is_sensor_configured(key) for key in LOAD_SUPPORT_SENSORS
+            ):
+                raise SystemConfigurationError(
+                    "Huawei partial load support requires a mapped watt ceiling, TOU, working mode and forcible status"
+                )
+            if controller.get_huawei_working_mode() != WORKING_MODE_TOU:
+                raise RuntimeError(
+                    "Huawei working mode has not confirmed direct Time Of Use"
+                )
+            if not self._can_change_discharge_limit(controller):
+                raise RuntimeError(
+                    "Huawei partial load support waiting for forcible operation to stop"
+                )
+            if any(
+                p != owned and self._tou_windows_overlap(p, window) for p in hardware
+            ):
+                raise RuntimeError(
+                    "An existing Huawei TOU window overlaps partial load support"
+                )
+            if window not in hardware and len(hardware) >= self.MAX_TOU_PERIODS:
+                raise RuntimeError(
+                    "No Huawei TOU slot is available for partial load support"
+                )
+            limit = controller.read_huawei_discharge_limit()
+            if state is None:
+                state = {
+                    "entity": limit[0],
+                    "original": limit[1],
+                    "confirmed": limit[1],
+                    "pending": None,
+                    "window": None,
+                    "window_confirmed": True,
+                }
+            if watts > state["original"]:
+                raise ValueError(
+                    f"Huawei requested {watts} W above the saved ceiling of {state['original']} W"
+                )
+            if watts == state["original"]:
+                # With no restriction, the next quarter needs its own
+                # confirmation before it can discharge.
+                assert quarter_window is not None
+                window = quarter_window
+                if owned is not None and (owned != window or limit[1] != watts):
+                    restoring = True
+                    hardware, removed = self._withdraw_load_support_window(
+                        controller, state, hardware
+                    )
+                    restoring = False
+                    writes += removed
+            writes += self._write_confirmed_limit(controller, state, limit, watts)
+            if window not in hardware:
+                state["window"] = window
+                state["window_confirmed"] = False
+                self._save_discharge_state(state)
+                controller.write_huawei_tou_periods(
+                    self._periods_to_text([*hardware, window])
+                )
+                writes += 1
+                state["window_confirmed"] = True
+                self._save_discharge_state(state)
+            if tracker is not None:
+                tracker.dismiss_by_category(LOAD_SUPPORT_FAILURE)
+            return live_intent, writes
+        except Exception as error:
+            if not restoring and state is not None and state["window"] is not None:
+                try:
+                    self._withdraw_load_support_window(
+                        controller, state, self._read_periods_from_hardware(controller)
+                    )
+                except Exception as withdrawal_error:
+                    error.add_note(
+                        f"Could not withdraw Huawei discharge window: {withdrawal_error}"
+                    )
+            logger.exception("Huawei LOAD_SUPPORT unavailable: %s", error)
+            if tracker is not None:
+                tracker.record_failure_once(
+                    category=LOAD_SUPPORT_FAILURE,
+                    operation="Reconcile Huawei partial load support",
+                    error=error,
+                )
+            raise
+
     def enter_demo_mode(self, controller: "HomeAssistantAPIController") -> None:
         """Restore AC permission safely before blocking live writes."""
         with self._tou_lock:
@@ -438,10 +904,12 @@ class HuaweiController(InverterController):
                 if (
                     controller.test_mode
                     or controller.service_domain != DEFAULT_SERVICE_DOMAIN
-                    or not controller.is_sensor_configured("huawei_working_mode")
                 ):
                     return
 
+                self._recover_load_support(controller)
+                if not controller.is_sensor_configured("huawei_working_mode"):
+                    return
                 ac_enabled = self._read_ac_permission(controller)
                 if ac_enabled is True:
                     return
@@ -478,11 +946,24 @@ class HuaweiController(InverterController):
                 and controller.test_mode is True
             ):
                 return 0, 0
+            if self._owns_load_support(controller):
+                baseline = self._build_candidate(
+                    [
+                        "IDLE" if intent == "LOAD_SUPPORT" else intent
+                        for intent in self.strategic_intents
+                    ],
+                    effective_period,
+                )
+                _, writes = self._reconcile_load_support(controller, baseline)
+                return writes, 0
             return self._sync_tou(controller)
 
     def _sync_tou(
         self,
         controller: "HomeAssistantAPIController",
+        desired_periods: list[dict] | None = None,
+        *,
+        hardware_periods: list[dict] | None = None,
     ) -> tuple[int, int]:
         """Write Huawei TOU periods to hardware, unless it already holds them.
 
@@ -521,7 +1002,8 @@ class HuaweiController(InverterController):
         """
         writes = 0
         failures: list[str] = []
-        desired_periods = self._periods
+        if desired_periods is None:
+            desired_periods = self._periods
 
         # Read before writing anything. The read raises rather than reporting
         # an empty list, so ordering decides what a failed read leaves behind:
@@ -529,11 +1011,10 @@ class HuaweiController(InverterController):
         # _hardware_write_pending and retries the whole sync next cycle. Done
         # after set_grid_charge, it would leave the battery holding a new
         # grid-charge state against the old period list for an hour.
-        hardware_periods = (
-            self._read_periods_from_hardware(controller)
-            if controller.is_sensor_configured("huawei_tou_periods")
-            else None
-        )
+        if hardware_periods is None and controller.is_sensor_configured(
+            "huawei_tou_periods"
+        ):
+            hardware_periods = self._read_periods_from_hardware(controller)
 
         has_working_mode = controller.is_sensor_configured("huawei_working_mode")
         # Keep AC permission independent of charge windows only on direct
@@ -672,7 +1153,38 @@ class HuaweiController(InverterController):
             logger.info("Set Huawei discharge_stop_soc to %d%%", configured_min_soc)
 
     def initialize_hardware(self, controller) -> None:
+        with self._tou_lock:
+            if controller.test_mode is not True:
+                self._recover_load_support(controller)
         self.sync_soc_limits(controller)
+
+    def leave_control_mode(
+        self, controller: "HomeAssistantAPIController | None"
+    ) -> None:
+        """Recover the saved watt ceiling before releasing live Huawei control."""
+        if controller is not None and controller.test_mode is not True:
+            with self._tou_lock:
+                self._recover_load_support(controller)
+
+    def _recover_load_support(self, controller: "HomeAssistantAPIController") -> None:
+        if not self._owns_load_support(controller):
+            return
+        state = self._load_discharge_state()
+        if state is None:
+            return
+        try:
+            self._restore_discharge_limit(
+                controller, state, self._read_periods_from_hardware(controller)
+            )
+        except Exception as error:
+            tracker = controller.failure_tracker
+            if tracker is not None:
+                tracker.record_failure_once(
+                    category=LOAD_SUPPORT_FAILURE,
+                    operation="Restore Huawei discharge ceiling",
+                    error=error,
+                )
+            raise
 
     def read_and_initialize_from_hardware(self, controller, current_hour: int) -> None:
         """Initialize the period list from what the battery currently holds.
@@ -714,6 +1226,13 @@ class HuaweiController(InverterController):
         """Compare Huawei periods a candidate schedule would produce against
         what's currently applied."""
         candidate_intents = schedule.original_dp_results["strategic_intent"]
+        if self._direct_load_support and [
+            intent == "LOAD_SUPPORT"
+            for intent in self.strategic_intents[current_period:]
+        ] != [
+            intent == "LOAD_SUPPORT" for intent in candidate_intents[current_period:]
+        ]:
+            return True, "Huawei capped load-support windows differ"
         new = self._build_candidate(candidate_intents, current_period)
         current = self._periods
 

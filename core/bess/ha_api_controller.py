@@ -12,6 +12,7 @@ import time
 import urllib.parse
 from datetime import datetime
 from functools import partial
+from math import isfinite
 from typing import Any, ClassVar
 
 import requests
@@ -2189,6 +2190,46 @@ class HomeAssistantAPIController:
             device_id=device_id,
             periods=periods_text,
         )
+
+    def read_huawei_discharge_limit(self) -> tuple[str, int, float, float, float]:
+        """Read the mapped Huawei discharge ceiling and writable watt range."""
+        entity_id = self._get_entity_for_service("battery_discharging_power_rate")
+        if not entity_id.startswith("number."):
+            raise SystemConfigurationError(
+                "Huawei discharge ceiling must be a number entity"
+            )
+        response = self._api_request(
+            "get",
+            f"/api/states/{entity_id}",
+            operation="Read Huawei discharge ceiling",
+            category="sensor_read",
+        )
+        try:
+            attributes = response["attributes"]
+            state = float(response["state"])
+            minimum = float(attributes["min"])
+            maximum = float(attributes["max"])
+            step = float(attributes["step"])
+            if (
+                attributes["unit_of_measurement"] != "W"
+                or not all(isfinite(v) for v in (state, minimum, maximum, step))
+                or not state.is_integer()
+                or not 0 <= minimum <= state <= maximum
+                or step <= 0
+            ):
+                raise ValueError("invalid ceiling or range in watts")
+        except (KeyError, TypeError, ValueError) as error:
+            raise SystemConfigurationError(
+                f"Huawei discharge ceiling '{entity_id}' or its watt range is unavailable"
+            ) from error
+        return entity_id, int(state), minimum, maximum, step
+
+    def set_huawei_discharge_limit(self, expected_entity: str, watts: int) -> None:
+        """Write watts to the same entity that supplied the original ceiling."""
+        entity_id = self._get_entity_for_service("battery_discharging_power_rate")
+        if entity_id != expected_entity or not entity_id.startswith("number."):
+            raise SystemConfigurationError("Huawei discharge ceiling mapping changed")
+        self._set_number_like(entity_id, watts, "Set Huawei discharge ceiling (W)")
 
     def read_huawei_tou_periods(self) -> list[str]:
         """Read the TOU period list currently programmed on the battery.

@@ -509,6 +509,8 @@ class BatterySystemManager:
         """
         if self._inverter_controller is None:
             return PlatformCapabilities()
+        if isinstance(self._inverter_controller, HuaweiController):
+            return self._inverter_controller.platform_capabilities(self._controller)
         return PlatformCapabilities.from_controller(
             self._inverter_controller, self.battery_settings
         )
@@ -546,7 +548,10 @@ class BatterySystemManager:
         if self.inverter_platform == "solis_modbus":
             return SolisModbusController(battery_settings=self.battery_settings)
         if self.inverter_platform == "huawei_solar_luna2000":
-            return HuaweiController(battery_settings=self.battery_settings)
+            return HuaweiController(
+                battery_settings=self.battery_settings,
+                load_support_plan=self._huawei_load_support_plan,
+            )
         if self.inverter_platform in (
             "solax_modbus_growatt_min",
             "solax_modbus_growatt_sph",
@@ -556,6 +561,23 @@ class BatterySystemManager:
                 control_mode=self.control_mode,
             )
         return GrowattMinController(battery_settings=self.battery_settings)
+
+    def _huawei_load_support_plan(
+        self,
+    ) -> tuple[datetime, tuple[PeriodData | None, ...], bool]:
+        """Snapshot the live quarter and the next contiguous load-support plan."""
+        now = time_utils.now()
+        index = time_utils.timestamp_to_period_index(now)
+        periods: list[PeriodData | None] = []
+        while True:
+            start = time_utils.period_start(now.date(), index + len(periods))
+            period = self.schedule_store.get_period_data_at(start)
+            periods.append(period)
+            if len(periods) >= 2 and (
+                period is None or period.decision.strategic_intent != "LOAD_SUPPORT"
+            ):
+                break
+        return now, tuple(periods), self.controller.get_discharge_inhibit_active()
 
     def switch_inverter_platform(self, platform: str) -> None:
         """Switch the inverter controller to a different platform at runtime.
